@@ -18,7 +18,7 @@ try {
     & $ResourceCompiler resource.rc -O coff -o ../build/resource.o
     if ($LASTEXITCODE -ne 0) { throw 'Resource build failed' }
     if ($RenderCheck) {
-        foreach ($Name in 'clearancecheck','upwardcheck','travelcheck','driftcheck') {
+        foreach ($Name in 'clearancecheck','upwardcheck','travelcheck','driftcheck','responsecheck') {
             & $Compiler @Common -mconsole -I. "../tests/$Name.cpp" ../build/resource.o @Libs -o "../build/$Name.exe"
             if ($LASTEXITCODE -ne 0) { throw "$Name build failed" }
             & "../build/$Name.exe"
