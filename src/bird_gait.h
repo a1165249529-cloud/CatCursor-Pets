@@ -5,7 +5,7 @@ namespace cat {
 
 // Footprints live on the ground plane. Y on the screen is foreshortened,
 // so turning and walking towards the viewer both move the toe anchors.
-class BirdGait {
+class FootPairGait {
     struct Point {
         double x=0,z=0;
         Point operator+(Point p) const {return {x+p.x,z+p.z};}
@@ -31,12 +31,13 @@ public:
     };
     void reset(){ *this={}; }
 
-    Result advance(double x,double z,double yaw,double size,double dt,double tempo) {
+    Result advance(double x,double z,double yaw,double size,double dt,double tempo,
+                   double halfWidth=10.,double reach=4.) {
         Result result;
         const double sn=std::sin(yaw),cs=std::cos(yaw);
         const Point center{x,z};
         const Point right{cs,-sn}, forward{sn,cs};
-        const Point nominal[2]={center+forward*4.-right*10.,center+forward*4.+right*10.};
+        const Point nominal[2]={center+forward*reach-right*halfWidth,center+forward*reach+right*halfWidth};
         if(std::abs(scale-size)>1e-5) {
             reset();
             scale=size;

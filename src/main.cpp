@@ -19,6 +19,7 @@
 #include "millet.h"
 #include "laser.h"
 #include "pointer_clearance.h"
+#include "cat_sidestep.h"
 
 #include <algorithm>
 #include <atomic>
@@ -612,6 +613,7 @@ struct App {
     cat::ParrotMotion birdMotion;
     cat::ParrotRig parrotRig;
     PointerClearance clearance;
+    cat::CatSidestep catSteps;
     POINT pointerSample{};
 
     // Settings
@@ -868,7 +870,7 @@ struct App {
         millet = {};
         propWin.hide(true);
         birdMotion = {};
-        clearance.reset();
+        clearance.reset(); catSteps.reset();
         if (!trayAdded) return;
         HICON old = nid.hIcon;
         nid.hIcon = makePetIcon();
@@ -1201,15 +1203,38 @@ struct App {
                 ctrl->setForaging(false);
                 propWin.hide(true);
             }
-            // Anchor the toes to the position actually drawn at desktop edges.
-            auto tracked=p;
-            tracked.x=x; tracked.y=y;
-            bird = birdMotion.step(tracked, dt, now, millet.held, birdKind);
-            millet.choreograph(bird, x, y, p.scale, now);
+            if(millet.active) {
+                bird=birdMotion.step(p,dt,now,millet.held,birdKind);
+                millet.choreograph(bird,x,y,p.scale,now);
+            }
         }
-        const POINT pos = desktop.windowOrigin(x, y, box.anchorX, box.anchorY, dpiScale);
-
-        auto& ctx = catWin.canvas();
+        const POINT pos=desktop.windowOrigin(x,y,box.anchorX,box.anchorY,dpiScale);
+        auto& ctx=catWin.canvas();
+        const RECT screen{desktop.left,desktop.top,
+                          desktop.left+std::lround(desktop.width*desktop.pixelsPerDip),
+                          desktop.top+std::lround(desktop.height*desktop.pixelsPerDip)};
+        const bool eating=parrot && millet.active && !millet.held;
+        const bool hold=now-lastMoveMs>180. && !p.returning && !dragging && !eating;
+        const double meal=eating ? millet.age(now) : 0.;
+        const double atGrain=cat::MilletSpray::ease(meal/210.)*(1.-cat::MilletSpray::ease((meal-955.)/210.));
+        const bool follow=!dragging && !millet.active && !p.returning &&
+                          now-lastMoveMs<3000. && !p.foraging;
+        const double scale=p.scale*desktop.pixelsPerDip;
+        const double height=parrot?(birdKind==cat::BirdKind::Cockatiel?108.:98.):99.;
+        const POINT placed=clearance.place(ctx.pixels(),ctx.width(),ctx.height(),pos,pointerSample,screen,
+            dpiScale,scale,dt,hold,atGrain,selfTest,box.anchorY*dpiScale,height*scale,follow,p.returning);
+        // Resolve the path BEFORE computing foot contacts. The click point
+        // and the controller's gesture input remain in the original space.
+        const double shiftX=(placed.x-pos.x)/desktop.pixelsPerDip;
+        const double shiftY=(placed.y-pos.y)/desktop.pixelsPerDip;
+        const double groundX=x+shiftX,groundY=y+shiftY;
+        if(parrot && !millet.active) {
+            auto tracked=p;
+            tracked.x=groundX;tracked.y=groundY;
+            // The original return footprints describe the unmoved path.
+            // Replant on the visible path for detours and the walk home.
+            bird=birdMotion.step(tracked,dt,now,false,birdKind,true);
+        }
         ctx.resetState();
         ctx.clear();
         ctx.save();
@@ -1225,19 +1250,12 @@ struct App {
             opts.coat = coat;
             opts.hasView = true;
             opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = desktop.width; opts.view[3] = desktop.height;
-            rig.draw(ctx, p.pose, opts);
+            auto pose=p.pose;
+            catSteps.step(pose,p.state,groundX,groundY,p.scale,shiftX,shiftY,dt);
+            rig.draw(ctx,pose,opts);
         }
         ctx.restore();
 
-        const RECT screen{desktop.left,desktop.top,
-                          desktop.left+std::lround(desktop.width*desktop.pixelsPerDip),
-                          desktop.top+std::lround(desktop.height*desktop.pixelsPerDip)};
-        const bool eating=parrot && millet.active && !millet.held;
-        const bool hold=now-lastMoveMs>180. && !p.returning && !dragging && !eating;
-        const double meal=eating ? millet.age(now) : 0.;
-        const double atGrain=cat::MilletSpray::ease(meal/210.)*(1.-cat::MilletSpray::ease((meal-955.)/210.));
-        const POINT placed=clearance.place(ctx.pixels(),ctx.width(),ctx.height(),pos,pointerSample,screen,
-            dpiScale,p.scale*desktop.pixelsPerDip,dt,hold,atGrain,selfTest);
         catWin.present(placed.x, placed.y, 255);
 
         // The props share a click-through surface, never their animation state.
@@ -1337,7 +1355,7 @@ struct App {
             restoreCursor();
             ctrl.reset();
             birdMotion = {};
-            clearance.reset();
+            clearance.reset(); catSteps.reset();
             catWin.hide(false);
             updateTrayTip(userPaused ? L"桌宠光标 · 已暂停" : L"桌宠光标 · 全屏自动静默中");
         } else {
@@ -1710,6 +1728,7 @@ int runSelfTest(HINSTANCE hInst) {
     double t = nowMs();
 
     auto stepAt = [&](POINT p, const char* act, int dx = 0, int dy = 0) {
+        app.pointerSample = p;
         app.updateMonitorFor(p);
         double dipX = app.desktop.x(p.x);
         double dipY = app.desktop.y(p.y);

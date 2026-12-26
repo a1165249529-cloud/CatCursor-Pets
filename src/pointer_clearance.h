@@ -14,7 +14,11 @@ class PointerClearance {
     struct Axis { double position=0,velocity=0,goal=0; };
     Axis dx,dy;
     double blockedFor=0,clearFor=0;
-    bool ready=false;
+    bool ready=false,havePointer=false,upward=false;
+    POINT lastPointer{};
+    double distanceX=0,distanceY=0;
+    int passSide=0;
+    double riseTime=0,fineTravel=0,quiet=0;
     struct Span {int first,last;};
     std::vector<Span> rows;
 
@@ -63,11 +67,13 @@ class PointerClearance {
 public:
     void reset() {
         dx={};dy={};blockedFor=clearFor=0;
-        ready=false;shape=nullptr;ink={};
+        ready=havePointer=upward=false;distanceX=distanceY=riseTime=0.;
+        fineTravel=quiet=0.;passSide=0;shape=nullptr;ink={};
     }
 
     POINT place(const uint32_t* pixels,int w,int h,POINT base,POINT pointer,RECT desktop,
-                double dpi,double scale,double dt,bool hold,double feeding,bool synthetic) {
+                double dpi,double scale,double dt,bool hold,double feeding,bool synthetic,
+                double anchorY,double headroom,bool freeFollow,bool goingHome) {
         CURSORINFO ci{sizeof(CURSORINFO)};
         if(!synthetic && GetCursorInfo(&ci)) {
             pointer=ci.ptScreenPos;
@@ -84,6 +90,33 @@ public:
                           pointer.y+std::min(ink.top,-LONG(std::ceil(2*unit)))-gap,
                           pointer.x+std::max(ink.right,LONG(std::ceil(14*unit)))+gap,
                           pointer.y+std::max(ink.bottom,LONG(std::ceil(21*unit)))+gap};
+        // Direction is a short history of pointer displacement in screen
+        // space. A momentary sideways wobble must not reverse the chase.
+        const bool wasUp=upward;
+        const double moveX=pointer.x-lastPointer.x,moveY=pointer.y-lastPointer.y;
+        if(havePointer && freeFollow) {
+            const double decay=std::exp(-dt/.083);
+            distanceX=distanceX*decay+moveX;
+            distanceY=distanceY*decay+moveY;
+            if(-distanceY>std::max(2.5*dpi,.43*std::abs(distanceX))) upward=true;
+            if(distanceY>2.*dpi || moveY>3*dpi ||
+               std::abs(distanceX)>std::max(5.*dpi,-distanceY*3.5)) upward=false;
+            if(-moveY>std::max(3.*dpi,.5*std::abs(moveX))) upward=true;
+            // Very slow motion arrives as isolated single-pixel messages.
+            // Accumulate net movement so alternating +/-1 jitter cancels.
+            quiet=(moveX==0. && moveY==0.) ? quiet+dt : 0.;
+            if(quiet>.28 || std::abs(moveX)>dpi || std::abs(moveY)>dpi) fineTravel=0.;
+            else {
+                fineTravel+=moveY;
+                if(std::abs(fineTravel)>=3*dpi) {
+                    if(std::abs(distanceX)<3*dpi) upward=fineTravel<0;
+                    fineTravel=0.;
+                }
+            }
+        } else { distanceX=distanceY=fineTravel=quiet=0.;upward=false; }
+        riseTime=upward ? riseTime+dt : 0.;
+        havePointer=true; lastPointer=pointer;
+        // The previous silhouette is available before posing this frame.
         // Ignore the moving soft shadow and transparent edge pixels.
         int left=w,right=-1,top=h,bottom=-1;
         rows.resize(h);
@@ -97,7 +130,12 @@ public:
             top=std::min(top,y);bottom=y;
             left=std::min(left,a);right=std::max(right,b);
         }
-        if(bottom<top) return base;
+        if(bottom<top) {
+            // New surface, no previous silhouette yet.
+            left=std::max(0,int(w*.5-40*scale)); right=w-1-left;
+            top=std::max(0,int(anchorY-headroom)); bottom=std::min(h-1,int(anchorY+14*scale));
+            for(int j=top;j<=bottom;++j)rows[j]={left,right};
+        }
         // Restrict against the outside desktop, never against a monitor seam.
         const LONG minX=desktop.left-left, maxX=std::max(minX,desktop.right-1-right);
         const LONG minY=desktop.top-top, maxY=std::max(minY,desktop.bottom-1-bottom);
@@ -145,15 +183,52 @@ public:
         // A brief crossing (including a wingbeat) is harmless. Resolve a
         // persistent obstruction at the closest edge, keeping the current
         // side if it's still practical. The solver supplies a target only.
-        if(!ready || blockedFor>=.070) {
+        // The root is at the feet. Its original ground-plane following
+        // distance projects to only 16 model pixels vertically. Reserve the
+        // full head height below an upward-moving pointer instead.
+        const double foot=base.y+anchorY;
+        const double below=cursor.bottom+headroom;
+        const bool room=below<=maxY+anchorY;
+        const double center=base.x+w*.5;
+        if(wasUp!=upward)
+            passSide=center+dx.position>pointer.x+7*dpi?1:-1;
+        if(wasUp!=upward && std::abs(moveX)>3*dpi)
+            passSide=moveX>0?-1:1;
+        if(pointer.x-desktop.left<85*scale+12*dpi)passSide=1;
+        if(desktop.right-pointer.x<85*scale+24*dpi)passSide=-1;
+        // While the pointer passes the feet, take a short diagonal step
+        // around it. Let the pointer build most of the trailing distance.
+        const double roomAtSide=(38.+12.*std::clamp(std::abs(distanceX)/(20.*dpi),0.,1.))*scale;
+        const double lane=passSide==1 ? cursor.right+roomAtSide : cursor.left-roomAtSide;
+        const double detour=lane-center;
+        const double progress=std::clamp((below-foot-dy.position)/(24.*scale+4.*dpi),0.,1.);
+        // On a return from the far side, let the planned ground path cross
+        // first. Pulling straight towards the final perch cuts the corner.
+        const bool besidePath=goingHome && (dy.position>25.*scale || center>pointer.x+7.*scale);
+        if(!ready || besidePath) {
+            // Start and return alongside the cursor. Approach on foot
+            // after the pause, without snapping back into the old pose.
+            const double beside=desktop.right-cursor.right>90*scale ?
+                                cursor.right+42.*scale : cursor.left-42.*scale;
+            const auto goal=solve(base.x+beside-center,base.y+pointer.y+.39*headroom-foot);
+            dx.goal=goal.x-base.x;dy.goal=goal.y-base.y;
+            if(!ready) {dx.position=dx.goal;dy.position=dy.goal;}
+            ready=true;
+        } else if(hold && !blocked && (!upward || y+anchorY>pointer.y+.55*headroom)) {
+            dx.goal=dx.position;dy.goal=dy.position;dx.velocity=dy.velocity=0.;
+        } else if(upward && room) {
+            dx.goal=detour*progress;
+            dy.goal=below-foot;
+        } else if(passSide && dy.position>9*dpi && !feeding && freeFollow) {
+            dx.goal=detour*std::clamp((foot+dy.position-cursor.top)/(35.*scale),0.,1.);
+            dy.goal=-10.*scale-5*dpi;
+        } else if(blockedFor>=((hold || feeding>0.)?.031:.070)) {
             const auto goal=solve(base.x+dx.position*.38,base.y+dy.position*.38);
             dx.goal=goal.x-base.x;dy.goal=goal.y-base.y;
-            if(!ready) { dx.position=dx.goal;dy.position=dy.goal;ready=true; }
-        } else if(hold && !blocked) {
-            dx.goal=dx.position;dy.goal=dy.position;dx.velocity=dy.velocity=0.;
         } else if(!hold && clearFor>.09) {
             dx.goal=dy.goal=0.;
         }
+        if(!upward && dy.position<=9*dpi)passSide=0;
         // Critically damp the *extra* offset, never the pointer or the
         // original chase. Limit vector speed in physical pixels per second.
         const double omega=25.,decay=std::exp(-omega*dt);
@@ -163,8 +238,17 @@ public:
             a.velocity=(a.velocity-omega*accel)*decay;
             return (error+accel)*decay-error;
         };
-        const double sx=advance(dx),sy=advance(dy);
-        const double limit=(105.*dpi+80.*scale)*dt;
+        const double sx=advance(dx);
+        double sy=advance(dy);
+        if(upward && room && sy>0.) {
+            const double settling=std::clamp((riseTime-.18)/.4,0.,1.);
+            const double passRate=std::max(0.,-distanceY/.083)+scale*(13.+68.*settling);
+            sy=std::min(sy,passRate*dt);
+            if(std::abs(dx.goal-dx.position)>17*scale && riseTime<.22)
+                sy=std::min(sy,(75*dpi+35*scale)*dt);
+        }
+        const double brisk=std::clamp((std::hypot(distanceX,distanceY)/dpi-12.)/13.,0.,1.);
+        const double limit=std::min(224.*dpi,112.*dpi+90.*scale+66.*dpi*brisk)*dt;
         const double fraction=std::min(1.,limit/std::max(.001,std::hypot(sx,sy)));
         auto integrate=[&](Axis& a,double step) {
             a.velocity*=fraction;
