@@ -1129,9 +1129,9 @@ struct App {
 
     void pollPointer(POINT pt, double now) {
         pointerSample=pt;
-        // Let the controller rest at the drop location while the bird eats.
-        // It will chase the current pointer naturally on the next sample.
-        if (millet.active && !millet.held && !hasOrigin) {
+        // Keep the drop fixed during the three bites. As the spray fades,
+        // blend back into the live chase, not the stale release position.
+        if (millet.active && !millet.held && !hasOrigin && millet.age(now)<955.) {
             hasPrevPt = false;
             return;
         }
@@ -1237,7 +1237,7 @@ struct App {
         const double meal=eating ? millet.age(now) : 0.;
         const double atGrain=cat::MilletSpray::ease(meal/210.)*(1.-cat::MilletSpray::ease((meal-955.)/210.));
         const POINT placed=clearance.place(ctx.pixels(),ctx.width(),ctx.height(),pos,pointerSample,screen,
-            dpiScale,p.scale*desktop.pixelsPerDip,p.heading,bird.flying,dt,hold,atGrain,selfTest);
+            dpiScale,p.scale*desktop.pixelsPerDip,dt,hold,atGrain,selfTest);
         catWin.present(placed.x, placed.y, 255);
 
         // The props share a click-through surface, never their animation state.

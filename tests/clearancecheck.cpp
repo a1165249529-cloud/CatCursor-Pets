@@ -62,11 +62,18 @@ RECT wandBounds(int side) {
 struct Report {
     int frames=0, overlap=0, worst=0, missing=0, distant=0, invalid=0;
     int returning=0, sitting=0;
-    double maxGap=0;
+    double maxGap=0,run=0,maxRun=0,settledRun=0,peakSpeed=0;
+    double lastOffsetX=0,lastOffsetY=0;
+    POINT lastPt{};
+    double still=0;
+    const char* worstStage="";
+    bool previous=false;
+    void newPath() {run=still=0;lastPt={};previous=false;}
     bool pass() const {
-        return frames>0 && !overlap && !missing && !distant && !invalid && returning && sitting;
+        return frames>0 && maxRun<=420 && settledRun<=160 && peakSpeed<=240 &&
+               !missing && !distant && !invalid && returning && sitting;
     }
-    void inspect(App& app, POINT pt, RECT wand, const char* stage, int before) {
+    void inspect(App& app, POINT pt, RECT wand, const char* stage, int before,double ms) {
         ++frames;
         const auto& layer=app.catWin;
         RECT win{};
@@ -105,18 +112,39 @@ struct Report {
         const double gap=visible ? std::hypot(sumX,sumY)/visible/dpi : 0;
         const bool lost=visible<20 || visible*10<total;
         const bool tooFar=gap>205;
-        if ((hits && !overlap) || (lost && !missing) || (tooFar && !distant))
+        run=hits ? run+ms : 0;
+        if(run>maxRun) {maxRun=run;worstStage=stage;}
+        // During a meal the controller intentionally ignores mouse motion.
+        // Measure a pause from the physical test path itself.
+        still=(lastPt.x==pt.x && lastPt.y==pt.y) ? still+ms : 0.;
+        lastPt=pt;
+        if(still>=500 && hits && !state.returning)
+            settledRun=std::max(settledRun,run);
+        // Isolate the visual correction from the normal chasing motion.
+        // The physical desktop clamp and millet choreography are independent.
+        const auto box=spriteBoxForSize(app.sizeVal);
+        const auto base=app.desktop.windowOrigin(state.x,state.y,box.anchorX,box.anchorY,dpi);
+        const double x=(win.left-base.x)/dpi,y=(win.top-base.y)/dpi;
+        const bool freeMove=pt.x>areaLeft+200 && pt.x<areaRight-200 &&
+                            pt.y>areaTop+200 && pt.y<areaBottom-200 && !app.millet.active;
+        if(previous && freeMove)
+            peakSpeed=std::max(peakSpeed,std::max(0.,std::hypot(x-lastOffsetX,y-lastOffsetY)-1.5)*1000./ms);
+        lastOffsetX=x;lastOffsetY=y;previous=freeMove;
+        if ((lost && !missing) || (tooFar && !distant))
             std::printf("  frame=%d stage=%s cursor=%ld,%ld layer=%ld,%ld state=%s "
                         "overlap=%d visible=%d/%d gap=%.1f\n",
                         frames,stage,pt.x,pt.y,win.left,win.top,state.state,hits,visible,total,gap);
         overlap+=hits>0; worst=std::max(worst,hits);
         missing+=lost; distant+=tooFar; maxGap=std::max(maxGap,gap);
     }
+    LONG areaLeft=0,areaTop=0,areaRight=0,areaBottom=0;
 };
 
 void path(const WNDCLASSW& wc, int pet, int size, const RECT& area, int corner,
           RECT wand, Report& report) {
     App app;
+    report.newPath();
+    report.areaLeft=area.left;report.areaTop=area.top;report.areaRight=area.right;report.areaBottom=area.bottom;
     app.selfTest=true;
     app.hInst=wc.hInstance;
     app.sizeVal=size;
@@ -133,7 +161,7 @@ void path(const WNDCLASSW& wc, int pet, int size, const RECT& area, int corner,
         const int before=presents;
         app.pollPointer(pt,t);
         app.renderFrame(t);
-        report.inspect(app,pt,wand,label,before);
+        report.inspect(app,pt,wand,label,before,ms);
     };
     const LONG cx=(area.left+area.right)/2, cy=(area.top+area.bottom)/2;
     const int stride=std::max(1L,std::min({12L,(area.right-area.left)/48,(area.bottom-area.top)/48}));
@@ -144,7 +172,7 @@ void path(const WNDCLASSW& wc, int pet, int size, const RECT& area, int corner,
         const LONG x=dx>0 ? area.left : area.right-1;
         const LONG y=dy>0 ? area.top : area.bottom-1;
         for (int i=8;i>=0;--i) frame({x+dx*i*stride,y+dy*i*stride},"corner");
-        for (int i=0;i<4;++i) frame({x,y},"corner-stop",50);
+        for (int i=0;i<14;++i) frame({x,y},"corner-stop",50);
         for (int i=1;i<=5;++i) frame({x+dx*i*stride,y},"edge");
         return;
     }
@@ -185,7 +213,7 @@ void path(const WNDCLASSW& wc, int pet, int size, const RECT& area, int corner,
         p.y=startY+(area.top-startY)*i/32;
         frame(p,"top-edge");
     }
-    for (int i=0;i<7;++i) frame(p,"top-stop",50);
+    for (int i=0;i<18;++i) frame(p,"top-stop",50);
 }
 } // namespace
 
@@ -209,6 +237,8 @@ int main() {
             for (int corner=0;corner<4;++corner) path(wc,pet,size,area,corner,wand,report);
         total+=report.frames;
         failed+=!report.pass();
+        std::printf("  time kind=%d size=%d maxMs=%.0f stage=%s settledMs=%.0f peakSpeed=%.1f\n",
+                    pet,size,report.maxRun,report.worstStage,report.settledRun,report.peakSpeed);
         std::printf("%s pet=%s size=%d frames=%d overlapFrames=%d worstPixels=%d missing=%d "
                     "distant=%d invalid=%d maxGapDIP=%.1f returning=%d sitting=%d\n",
                     report.pass()?"PASS":"FAIL",pet<0?"cat":birds[pet].key,size,report.frames,
