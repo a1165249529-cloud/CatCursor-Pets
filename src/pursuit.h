@@ -16,7 +16,7 @@ public:
     struct Root {double x,y,yaw;};
     bool enabled() const { return shape.rx>0; }
     void cancel() {brake=0;stop();}
-    void stop() {speed=turnSpeed=closing=0;}
+    void stop() {speed=turnSpeed=closing=0; reversal={};}
 
     Root beside(double px,double py,double currentX) const {
         const double x=px+shape.cx;
@@ -32,8 +32,31 @@ public:
     void observe(double dt,double px,double py,bool paused) {
         const double gain=-std::expm1(-dt/.038);
         if(havePointer) {
-            vx+=((px-lastX)/dt-vx)*gain;
-            vy+=((py-lastY)/dt-vy)*gain;
+            const double dx=px-lastX,dy=py-lastY;
+            const double travel=std::hypot(dx,dy), pace=std::hypot(vx,vy);
+            if(!paused && travel>.01) {
+                // Start the clock at the first opposite sample, before the
+                // smoothed velocity has caught up. Ignore isolated jitter.
+                if(reversal.active && dx*reversal.x+dy*reversal.y<.4*travel)
+                    reversal={};
+                if(!reversal.active && pace>38. && closing>.25 &&
+                   dx*vx+dy*vy<-.76*travel*pace) {
+                    reversal.active=true;
+                    reversal.x=dx/travel; reversal.y=dy/travel;
+                    reversal.startX=lastX; reversal.startY=lastY;
+                }
+                if(reversal.active) {
+                    auto& r=reversal;
+                    r.quiet=0.;
+                    const double ux=px-r.startX,uy=py-r.startY;
+                    r.distance=std::hypot(ux,uy);
+                    if(r.distance>.1) {r.x=ux/r.distance;r.y=uy/r.distance;}
+                }
+            } else if(reversal.active && (reversal.quiet+=dt)>.045) {
+                reversal={};
+            }
+            vx+=(dx/dt-vx)*gain;
+            vy+=(dy/dt-vy)*gain;
         }
         lastX=px;lastY=py;havePointer=true;
         if(paused){ cancel();return; }
@@ -65,6 +88,52 @@ public:
         const double dx=std::clamp(tx,shape.left,shape.right)-a.x;
         const double dz=(std::clamp(ty,shape.top,shape.bottom)-a.y)/CatRig::SE;
         const double dist=std::hypot(dx,dz);
+        if(reversal.active) {
+            auto& r=reversal;
+            r.age+=dt;
+            // A reversal used to wait for the pointer to traverse the full
+            // diameter of the stand-off ellipse. Let the pet turn on the
+            // spot, then take a short forward stride as the cursor passes.
+            constexpr double response=.200, pushOff=response-.033;
+            if(r.distance<3. && r.age<.065) {
+                // Brake immediately while confirming the reversal. Letting
+                // the old stride finish here adds frame-rate dependent lag.
+                speed=0.;
+                return a;
+            }
+            if(r.age>.225 && (u*r.x+v*r.y)>0. && reach>0.) {
+                reversal={};
+            } else if(r.distance>=3. && r.age<1.8) {
+                if(!r.pivot) {
+                    r.pivot=true;
+                    r.startYaw=a.yaw;
+                    r.startTime=r.age-dt;
+                    r.arc=CatPose::wrap(std::atan2(r.x,r.y/CatRig::SE)-a.yaw);
+                    speed=turnSpeed=0.;
+                }
+                const double length=std::max(.11,pushOff-r.startTime);
+                const double f=std::clamp((r.age-r.startTime)/length,0.,1.);
+                // Constant angular speed between short acceleration ramps.
+                constexpr double ramp=.15;
+                const double progress=f<ramp ? f*f/(2*ramp*(1.-ramp)) : f>1.-ramp ?
+                    1.-(1.-f)*(1.-f)/(2*ramp*(1.-ramp)) : (f-ramp*.5)/(1.-ramp);
+                a.yaw=CatPose::wrap(r.startYaw+r.arc*progress);
+                if(f<1.)return a;
+                const double angle=std::atan2(r.x,r.y/CatRig::SE);
+                a.yaw=CatPose::wrap(a.yaw+std::clamp(CatPose::wrap(angle-a.yaw),-dt*10.,dt*10.));
+                const double after=r.age-(r.startTime+length);
+                const double pace=std::max(0.,vx*r.x+vy*r.y);
+                const double launch=std::min(132.,pace);
+                const double cruise=pace*.26;
+                const double blend=std::clamp((after-.11)/.10,0.,1.);
+                const double forward=(launch+(cruise-launch)*blend)*std::clamp((after-.5*dt)/.030,0.,1.);
+                const double sx=std::sin(a.yaw),sy=std::cos(a.yaw)*CatRig::SE;
+                speed=forward/std::hypot(sx,sy);
+                a.x=std::clamp(a.x+sx*speed*dt,shape.left,shape.right);
+                a.y=std::clamp(a.y+sy*speed*dt,shape.top,shape.bottom);
+                return a;
+            } else reversal={};
+        }
         // If the pointer cuts back through the body, let it pass. Turn
         // towards its exit before resuming the chase, feet still planted.
         const double ahead=std::clamp((std::hypot(vx,vy)-45.)/280.,0.,1.)*.085;
@@ -100,6 +169,11 @@ public:
         return a;
     }
 private:
+    struct Reversal {
+        bool active=false,pivot=false;
+        double x=0,y=0,startX=0,startY=0,distance=0,age=0,quiet=0;
+        double startYaw=0,startTime=0,arc=0;
+    } reversal;
     bool havePointer=false;
     double lastX=0,lastY=0,vx=0,vy=0,brake=0;
     double speed=0,turnSpeed=0,closing=0;

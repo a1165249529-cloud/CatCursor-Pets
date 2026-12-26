@@ -24,7 +24,7 @@ try {
             & "../build/$Name.exe"
             if ($LASTEXITCODE -ne 0) { throw "$Name exited with code $LASTEXITCODE" }
         }
-        foreach ($Name in 'sidestepcheck','gaitcheck', 'shadowcheck', 'wheelcheck', 'reactioncheck', 'settlecheck', 'sleepcheck', 'turncheck', 'yarncheck') {
+        foreach ($Name in 'turncheck_latency','sidestepcheck','gaitcheck', 'shadowcheck', 'wheelcheck', 'reactioncheck', 'settlecheck', 'sleepcheck', 'turncheck', 'yarncheck') {
             & $Compiler @Common -mconsole -I. "../tests/$Name.cpp" -o "../build/$Name.exe"
             if ($LASTEXITCODE -ne 0) { throw "$Name build failed" }
             & "../build/$Name.exe"
