@@ -283,7 +283,7 @@ class ParrotMotion {
 public:
     void press(double ms, int which) { click=ms; button=which; }
     BirdPose step(const CatController::FrameOut& p, double dt, double ms, bool held,
-                  BirdKind kind=BirdKind::Budgie,bool visiblePath=false) {
+                  BirdKind kind=BirdKind::Budgie) {
         dt=std::clamp(dt,.001,.05);
         const bool tumbling=std::strcmp(p.state,"spinFall")==0;
         const bool dancing=std::strcmp(p.state,"purr360")==0;
@@ -311,10 +311,9 @@ public:
         const bool sleep=!held && std::strcmp(p.state,"sleep")==0;
         const bool resting=!held && std::strcmp(p.state,"lieDown")==0;
         nap=approach(nap, sleep?1.0:(resting?.65:0.0),dt,sleep||resting?.27:.07);
-        const bool plannedSteps=p.returning && !visiblePath;
-        const bool special=plannedSteps || tumbling || dancing || sleep || resting;
+        const bool special=p.returning || tumbling || dancing || sleep || resting;
         const bool jump=button==2 && age>=0 && age<360;
-        updateFlight(travel,seconds,dt,ms,held || jump,special || p.returning || (p.foraging && !held));
+        updateFlight(travel,seconds,dt,ms,held || jump,special || (p.foraging && !held));
         grip=approach(grip,held?1.0:0.0,dt,.08);
         phase=std::fmod(phase+dt*TAU*(3.7+1.75*sat(pointerSpeed/850.)),TAU);
         BirdPose b;
@@ -348,7 +347,7 @@ public:
             b.crest+=.18*touch;
         }
         const double blinkPhase=std::fmod(t,3.27);
-        if(plannedSteps) {
+        if(p.returning) {
             for(int i=0;i<2;++i) {
                 const auto& foot=p.birdFeet[i];
                 b.stepLift[i]=foot.lift; b.stepX[i]=foot.x;

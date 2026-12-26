@@ -10,12 +10,11 @@ namespace cat {
 // Reverse the hind pair so the cat steps on opposing diagonals.
 class CatSidestep {
     FootPairGait front,hind;
-    double prevX=0,prevY=0,weight=0,settle=0;
-    bool valid=false;
+    double weight=0,settle=0;
 public:
     void reset() { *this={}; }
     void step(CatPose& pose,const char* state,double x,double y,double scale,
-              double offsetX,double offsetY,double dt) {
+              bool turningOrSidestepping,double dt) {
         if(std::strcmp(state,"idle") && std::strcmp(state,"walk") && std::strcmp(state,"run")) {
             reset();
             return;
@@ -24,10 +23,8 @@ public:
         const double yaw=pose.root.yaw;
         const auto a=front.advance(gx,gz,yaw,scale,dt,1.,10.,17.);
         const auto b=hind.advance(gx,gz,yaw,scale,dt,1.,-10.,-17.);
-        if(valid && std::hypot(offsetX-prevX,offsetY-prevY)>dt*2*scale)
-            settle=.21;
+        if(turningOrSidestepping) settle=.21;
         else settle=std::max(0.,settle-dt);
-        prevX=offsetX;prevY=offsetY;valid=true;
         const bool midStep=a.feet[0].lift+a.feet[1].lift+b.feet[0].lift+b.feet[1].lift>.1;
         const bool stepping=settle>0 || (weight>.95 && midStep && !std::strcmp(state,"idle"));
         weight=std::clamp(weight+dt*(stepping?18.:-8.),0.,1.);

@@ -82,11 +82,13 @@ bool runSize(App& app, UINT sizeId, int size) {
     const LONG startX = p.x;
     RECT startRect{};
     if (!GetWindowRect(app.catWin.hwnd(), &startRect)) return false;
-    // At 25 ms per frame this covers motion, three clicks and a wheel burst.
-    // The subsequent 7 s of stillness exercise the awake resting pose.
+    // Allow the pointer to cross a large bird from either side, then
+    // continue beyond its following range. A 128 px pass alone can end
+    // inside the standing radius and should not push the bird sideways.
+    const int travelFrames=std::max(64,int(std::ceil(2*size*app.dpiScale/4.))+16);
     for (int i = 0; i < 264; ++i) {
         t += i < 124 ? 25.0 : 50.0;
-        p.x = startX + std::min(i, 32) * 4;
+        p.x = startX + std::min(i,travelFrames)*4;
         auto queue = [&](UINT msg, int delta = 0) {
             return app.mouseRing.push({msg, p, delta});
         };

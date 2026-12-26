@@ -22,10 +22,10 @@ static bool check(int hz,double size,int kind) {
         const double x=620+size*39*u, y=400+size*cat::CatRig::SE*14*u;
         cat::CatPose pose=cat::CatPose::rest();
         cat::BirdPose b;
-        if(kind<0) paws.step(pose,"idle",x,y,size,x-620,y-400,dt);
+        if(kind<0) paws.step(pose,"idle",x,y,size,t>=.25 && t<=1.75,dt);
         else {
             frame.x=x; frame.y=y;
-            b=bird.step(frame,dt,10000.+i*dt*1000,false,cat::BirdKind(kind),true);
+            b=bird.step(frame,dt,10000.+i*dt*1000,false,cat::BirdKind(kind));
             if(b.flying>.01) return false;
         }
         for(int j=0;j<count;++j) {

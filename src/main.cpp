@@ -1137,6 +1137,11 @@ struct App {
             hasPrevPt = false;
             return;
         }
+        if(millet.active && !millet.held && !hasOrigin && !hasPrevPt && ctrl) {
+            const double s=modelScale();
+            ctrl->adoptLanding(millet.x-millet.sign*40*s,millet.ground(now,s),
+                               millet.sign*cat::MilletSpray::landingYaw);
+        }
         if (hasOrigin) {
             if (GetAsyncKeyState(VK_LBUTTON) >= 0) {
                 releaseDragFromInput(pt, now);
@@ -1187,6 +1192,9 @@ struct App {
 
         ctrl->setScale(modelScale());
         if (hasOrigin || dragging || millet.active) ctrl->resetSleepTimer();
+        const double crown=parrot?(birdKind==cat::BirdKind::Cockatiel?100.:84.):85.;
+        ctrl->setPursuit(clearance.sense(catWin.bits(),catWin.width(),catWin.height(),
+            pointerSample,dpiScale,desktop.pixelsPerDip,modelScale(),desktop.width,desktop.height,crown,selfTest));
         const auto& p = ctrl->update(dt, now);
         updateWandBend(p.hotX, p.hotY, dt, now);
 
@@ -1203,38 +1211,11 @@ struct App {
                 ctrl->setForaging(false);
                 propWin.hide(true);
             }
-            if(millet.active) {
-                bird=birdMotion.step(p,dt,now,millet.held,birdKind);
-                millet.choreograph(bird,x,y,p.scale,now);
-            }
+            bird=birdMotion.step(p,dt,now,millet.held,birdKind);
+            if(millet.active) millet.choreograph(bird,x,y,p.scale,now);
         }
         const POINT pos=desktop.windowOrigin(x,y,box.anchorX,box.anchorY,dpiScale);
         auto& ctx=catWin.canvas();
-        const RECT screen{desktop.left,desktop.top,
-                          desktop.left+std::lround(desktop.width*desktop.pixelsPerDip),
-                          desktop.top+std::lround(desktop.height*desktop.pixelsPerDip)};
-        const bool eating=parrot && millet.active && !millet.held;
-        const bool hold=now-lastMoveMs>180. && !p.returning && !dragging && !eating;
-        const double meal=eating ? millet.age(now) : 0.;
-        const double atGrain=cat::MilletSpray::ease(meal/210.)*(1.-cat::MilletSpray::ease((meal-955.)/210.));
-        const bool follow=!dragging && !millet.active && !p.returning &&
-                          now-lastMoveMs<3000. && !p.foraging;
-        const double scale=p.scale*desktop.pixelsPerDip;
-        const double height=parrot?(birdKind==cat::BirdKind::Cockatiel?108.:98.):99.;
-        const POINT placed=clearance.place(ctx.pixels(),ctx.width(),ctx.height(),pos,pointerSample,screen,
-            dpiScale,scale,dt,hold,atGrain,selfTest,box.anchorY*dpiScale,height*scale,follow,p.returning);
-        // Resolve the path BEFORE computing foot contacts. The click point
-        // and the controller's gesture input remain in the original space.
-        const double shiftX=(placed.x-pos.x)/desktop.pixelsPerDip;
-        const double shiftY=(placed.y-pos.y)/desktop.pixelsPerDip;
-        const double groundX=x+shiftX,groundY=y+shiftY;
-        if(parrot && !millet.active) {
-            auto tracked=p;
-            tracked.x=groundX;tracked.y=groundY;
-            // The original return footprints describe the unmoved path.
-            // Replant on the visible path for detours and the walk home.
-            bird=birdMotion.step(tracked,dt,now,false,birdKind,true);
-        }
         ctx.resetState();
         ctx.clear();
         ctx.save();
@@ -1251,12 +1232,13 @@ struct App {
             opts.hasView = true;
             opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = desktop.width; opts.view[3] = desktop.height;
             auto pose=p.pose;
-            catSteps.step(pose,p.state,groundX,groundY,p.scale,shiftX,shiftY,dt);
+            catSteps.step(pose,p.state,p.x,p.y,p.scale,p.sidestepping,dt);
             rig.draw(ctx,pose,opts);
         }
         ctx.restore();
 
-        catWin.present(placed.x, placed.y, 255);
+        catWin.present(pos.x,pos.y,255);
+        clearance.presented(pos);
 
         // The props share a click-through surface, never their animation state.
         if (parrot && millet.active) {
@@ -1270,10 +1252,7 @@ struct App {
             layer.translate(-desktop.x(origin.x), -desktop.y(origin.y));
             millet.draw(layer, p.scale, now);
             layer.restore();
-            const double share=atGrain*cat::MilletSpray::ease((meal-210.)/80.);
-            propWin.present(origin.x+std::lround(share*(placed.x-pos.x)),
-                            origin.y+std::lround(share*(placed.y-pos.y)),
-                            static_cast<uint8_t>(std::lround(255*millet.opacity(now))));
+            propWin.present(origin.x,origin.y,static_cast<uint8_t>(std::lround(255*millet.opacity(now))));
         } else if (!parrot && yarnActive) {
             if (yarnHeld) {
                 if (!yarnGrabbed) yarnGrabbed = ctrl->grab(yarn.r * 1.45 / p.scale, yarn.r * cat::YarnBall::CE);
@@ -1281,8 +1260,8 @@ struct App {
                 double g = p.grip.valid ? p.grip.g : 0.0;
                 double angle = p.pose.root.yaw;
                 double hx = p.hotX, hy = p.hotY + yarn.r * cat::YarnBall::CE;
-                double gx = p.grip.valid ? p.grip.x+(placed.x-pos.x)/desktop.pixelsPerDip : 0.0;
-                double gy = p.grip.valid ? p.grip.y+(placed.y-pos.y)/desktop.pixelsPerDip : 0.0;
+                double gx = p.grip.valid ? p.grip.x : 0.0;
+                double gy = p.grip.valid ? p.grip.y : 0.0;
                 double tx = hx + g * (gx + std::sin(angle) * yarn.r * 0.85 - hx);
                 double ty = hy + g * (gy + std::cos(angle) * yarn.r * 0.85 * cat::YarnBall::SE - hy);
                 double blend = std::max(1.0 - std::exp(-dt / 0.035), std::min(1.0, yarnGripTime / 0.3));
@@ -1761,11 +1740,18 @@ int runSelfTest(HINSTANCE hInst) {
     app.coat = cat::CatCoat::Calico;
     stepAt(p, "");
 
-    // Calm, awake pets can already use the low frame rate. The independent
-    // sleepcheck test verifies the full idle delay and wake-up transitions.
-    for (int f = 0; f < 260; ++f) {
+    // Facing the new track and finishing the return walk take different
+    // amounts of time. Check idle power saving after the last step and sit
+    // transition, not in the middle of a turn at a fixed timestamp.
+    bool settled=false;
+    for (int f = 0; f < 500; ++f) {
         t += 20.0;
         app.renderFrame(t);
+        const auto& state=app.ctrl->update(0,t);
+        if(!state.returning && !std::strcmp(state.state,"sit") && app.ctrl->motionTier()==2) {
+            settled=true;
+            break;
+        }
     }
     int sleepTier = app.ctrl ? app.ctrl->motionTier() : -1;
 
@@ -1828,7 +1814,8 @@ int runSelfTest(HINSTANCE hInst) {
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
     std::ofstream log((getExeDir() + L"\\test.log").c_str(), std::ios::trunc);
-    log << "status=ok"
+    const bool passed=app.drawn && visible>=100 && clickThrough && settled && sleepTier==2 && fsTestOk;
+    log << (passed?"status=ok":"status=failed")
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
         << " visible_pixels=" << visible
@@ -1841,8 +1828,7 @@ int runSelfTest(HINSTANCE hInst) {
         << " working_set_kb=" << (pmc.WorkingSetSize / 1024)
         << "\n";
 
-    if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk) return 3;
-    return 0;
+    return passed?0:3;
 }
 
 int runBench(HINSTANCE hInst, int seconds) {

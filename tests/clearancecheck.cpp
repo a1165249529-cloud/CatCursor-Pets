@@ -63,6 +63,8 @@ struct Report {
     int frames=0, overlap=0, worst=0, missing=0, distant=0, invalid=0;
     int returning=0, sitting=0;
     double maxGap=0,run=0,maxRun=0,settledRun=0,peakSpeed=0;
+    int parkedHits=0, parkSamples=0;
+    double maxPlacementError=0;
     double lastOffsetX=0,lastOffsetY=0;
     POINT lastPt{};
     double still=0;
@@ -70,7 +72,11 @@ struct Report {
     bool previous=false;
     void newPath() {run=still=0;lastPt={};previous=false;}
     bool pass() const {
-        return frames>0 && maxRun<=420 && settledRun<=160 && peakSpeed<=240 &&
+        // The user can deliberately park the pointer on the pet. Record
+        // crossing durations, but only require clearance after walking home.
+        // A detached display offset is now a failure even for a single frame.
+        return frames>0 && parkSamples>0 && !parkedHits && maxPlacementError<=.01 &&
+               peakSpeed<=.01 &&
                !missing && !distant && !invalid && returning && sitting;
     }
     void inspect(App& app, POINT pt, RECT wand, const char* stage, int before,double ms) {
@@ -120,13 +126,18 @@ struct Report {
         lastPt=pt;
         if(still>=500 && hits && !state.returning)
             settledRun=std::max(settledRun,run);
-        // Isolate the visual correction from the normal chasing motion.
-        // The physical desktop clamp and millet choreography are independent.
+        if(still>=4500 && !state.returning && std::strcmp(state.state,"sit")==0) {
+            ++parkSamples;
+            if(hits) ++parkedHits;
+        }
+        // Check the submitted anchor against the actual path, excluding
+        // desktop clamping and the separate beak-to-seed animation.
         const auto box=spriteBoxForSize(app.sizeVal);
         const auto base=app.desktop.windowOrigin(state.x,state.y,box.anchorX,box.anchorY,dpi);
         const double x=(win.left-base.x)/dpi,y=(win.top-base.y)/dpi;
         const bool freeMove=pt.x>areaLeft+200 && pt.x<areaRight-200 &&
                             pt.y>areaTop+200 && pt.y<areaBottom-200 && !app.millet.active;
+        if(freeMove)maxPlacementError=std::max(maxPlacementError,std::hypot(x,y));
         if(previous && freeMove)
             peakSpeed=std::max(peakSpeed,std::max(0.,std::hypot(x-lastOffsetX,y-lastOffsetY)-1.5)*1000./ms);
         lastOffsetX=x;lastOffsetY=y;previous=freeMove;
@@ -237,6 +248,8 @@ int main() {
             for (int corner=0;corner<4;++corner) path(wc,pet,size,area,corner,wand,report);
         total+=report.frames;
         failed+=!report.pass();
+        std::printf("  path offset=%.2f parkedHits=%d/%d\n",
+                    report.maxPlacementError,report.parkedHits,report.parkSamples);
         std::printf("  time kind=%d size=%d maxMs=%.0f stage=%s settledMs=%.0f peakSpeed=%.1f\n",
                     pet,size,report.maxRun,report.worstStage,report.settledRun,report.peakSpeed);
         std::printf("%s pet=%s size=%d frames=%d overlapFrames=%d worstPixels=%d missing=%d "

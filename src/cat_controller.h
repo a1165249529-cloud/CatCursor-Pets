@@ -4,6 +4,7 @@
 #include "cat_rig.h"
 #include "rest_walk.h"
 #include "wheel_pose.h"
+#include "pursuit.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -42,7 +43,7 @@ public:
         // Gesture phase and unmodified ground heading, before the cat's
         // own spin. Birds use the same gesture clock with their own poses.
         double actionPhase = 0, heading = HA;
-        bool returning = false, foraging = false;
+        bool returning = false, foraging = false, sidestepping = false;
         RestWalk::Step birdFeet[2]{};
         WheelPose wheel{};
     };
@@ -60,6 +61,16 @@ public:
         C_ = {wq(RA_.x), Bq(RA_.y)};
         packBlend(CatClips::instance().eval(ClipId::Idle, 0.0), Xq_.data());
         zq_ = Xq_;
+    }
+
+    void setPursuit(const Pursuit::Shape& shape) {
+        const bool first=!pursuit_.enabled() && !hasLastOut_;
+        pursuit_.shape=shape;
+        if(first) {
+            const auto start=pursuit_.beside(RA_.x,RA_.y,RA_.x+shape.cx);
+            t_={wq(start.x),Bq(start.y)};
+            q_=g_=start.yaw;
+        }
     }
 
     void setBounds(double w, double h) {
@@ -143,6 +154,17 @@ public:
             Sq_ = {RA_.x, RA_.y};
             XA_ = 0;
         }
+    }
+
+    // The feeding animation has already placed the bird here. Continue
+    // from its planted feet when the last bite ends instead of blending
+    // back to a second, invisible chase path under the pointer.
+    void adoptLanding(double x,double y,double yaw) {
+        t_={wq(x),Bq(y)};
+        q_=g_=yaw;
+        l_={};V_=0;Z_.active=w_.active=false;
+        restWalk_={};pursuit_.cancel();
+        for(auto& foot:feet_)foot={};
     }
 
     void pointerMove(double x, double y, double nowMs) {
@@ -437,11 +459,23 @@ public:
             !mA_.active && !j_.active && !tq_.active && !hasQueuedDashPress_ &&
             !IA_.active && eV_==0.0 && !zA_.has_value() && !uA;
         const bool wheelHold=wheelStationary_ && wheel_.active(nowMs);
-        const bool holding=quiet && (wheelHold || (stillMs>=145.0 &&
-            (restWalk_.planned || std::hypot(N-t_.x,O-t_.z)<oA_+5.)));
+        const bool following=pursuit_.enabled() && !isTrick(pA_.name) && !Z_.active;
+        const Pursuit::Root root{toScrX(t_.x),toScrY(t_.z),q_};
+        if(pursuit_.enabled())
+            pursuit_.observe(dt,RA_.x,RA_.y,!following || restWalk_.active ||
+                              j_.active || pA_.name!=ClipId::Idle);
+        const bool arrived=following ? pursuit_.radius(root.x,root.y,RA_.x,RA_.y)<1.12 :
+                                       std::hypot(N-t_.x,O-t_.z)<oA_+5.;
+        const bool holding=quiet &&
+                           (wheelHold || (stillMs>=145. && (restWalk_.planned || arrived)));
         if (holding && MA && !restWalk_.planned && stillMs>=RestWalk::delayMs) {
-            const double face=pickRestYaw();
-            restWalk_.plan({t_.x,t_.z,q_}, {N-oA_*std::sin(face),O-oA_*std::cos(face),face});
+            if(following) {
+                const auto end=pursuit_.beside(RA_.x,RA_.y,root.x);
+                restWalk_.plan({t_.x,t_.z,q_},{wq(end.x),Bq(end.y),end.yaw});
+            } else {
+                const double face=pickRestYaw();
+                restWalk_.plan({t_.x,t_.z,q_}, {N-oA_*std::sin(face),O-oA_*std::cos(face),face});
+            }
         }
         if (MA && !Z_.active && tq_.active && tq_.t < 0.5 && std::cos(q_) < 0.45) {
             Z_ = {true, pickRestYaw(), 330.0 / oA_};
@@ -463,6 +497,23 @@ public:
             q_=g_=next.yaw;
         } else if (holding) {
             l_={}; g_=q_; V_=r_=L_=EA_=0; P_=false;
+            pursuit_.stop();
+        } else if(pursuit_.enabled() && (isTrick(pA_.name) || eV_>.02)) {
+            l_={}; pursuit_.stop();
+        } else if (following && pA_.name==ClipId::Idle) {
+            // Resolve the ground path once, before selecting gait, phase,
+            // foot anchors, feathers, and shadow. No later sprite translation.
+            auto a=root;
+            const int steps=std::max(1,int(std::ceil(dt/.006)));
+            for(int i=1;i<=steps;++i) {
+                const double f=double(i)/steps;
+                a=pursuit_.advance(a,toScrX(mix(C_.x,N,f)),toScrY(mix(C_.z,O,f)),dt/steps,GA_);
+            }
+            l_={(wq(a.x)-t_.x)/dt,(Bq(a.y)-t_.z)/dt};
+            V_=CatPose::wrap(a.yaw-q_)/dt;
+            t_={wq(a.x),Bq(a.y)};
+            q_=g_=a.yaw;
+            w_.active=false;
         } else if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !(pA_.name == ClipId::Wake && pA_.full)) {
             int sub = std::max(1, static_cast<int>(std::ceil(dt / 0.006)));
             double sdt = dt / sub;
@@ -758,6 +809,8 @@ public:
         lastOut_.actionPhase = clamp(pA_.t,0.,1.);
         lastOut_.heading = q_;
         lastOut_.returning=steppingHome;
+        lastOut_.sidestepping=pursuit_.enabled() && !steppingHome &&
+            std::abs(V_)>.75 && Cq<125.;
         lastOut_.foraging=foraging_;
         for(int i=0;i<2;++i)
             lastOut_.birdFeet[i]=steppingHome ? restWalk_.place(i?10.:-10.,4.,i,7.) : RestWalk::Step{};
@@ -1524,6 +1577,7 @@ private:
     struct { bool active = false; double t = 0, clock = 0, loud = 1, to = 1; } tq_;
     struct { bool active = false, on = false; double g = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
     WheelMotion wheel_;
+    Pursuit pursuit_;
     bool wheelStationary_ = false;
 
     // Pose transition blender
