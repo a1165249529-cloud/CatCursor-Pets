@@ -36,7 +36,10 @@ struct MilletSpray {
         // Leave the system cursor tip free. Near an outer edge keep the
         // grains inside the visible desktop, without snapping at a seam.
         x=std::clamp(px+8*scale,21*scale,width-21*scale);
-        y=std::clamp(py-13*scale,30*scale,height-28*scale);
+        // Leave room below the grains for the lowered bill and the pointer.
+        // Use the same height while held and released, so only gravity
+        // moves the seed head when the mouse button comes up.
+        y=std::clamp(py-32*scale-9,30*scale,height-28*scale);
     }
     void land(double ms,double birdX,double width,double scale) {
         held=false;releaseMs=ms;

@@ -18,6 +18,7 @@
 #include "yarn.h"
 #include "millet.h"
 #include "laser.h"
+#include "pointer_clearance.h"
 
 #include <algorithm>
 #include <atomic>
@@ -610,6 +611,8 @@ struct App {
 
     cat::ParrotMotion birdMotion;
     cat::ParrotRig parrotRig;
+    PointerClearance clearance;
+    POINT pointerSample{};
 
     // Settings
     bool parrot = false;
@@ -865,6 +868,7 @@ struct App {
         millet = {};
         propWin.hide(true);
         birdMotion = {};
+        clearance.reset();
         if (!trayAdded) return;
         HICON old = nid.hIcon;
         nid.hIcon = makePetIcon();
@@ -1055,6 +1059,14 @@ struct App {
             const auto& frame = ctrl->update(0, now);
             millet.follow(dipX, dipY, modelScale(), desktop.width, desktop.height, .016);
             millet.land(now, frame.x, desktop.width, modelScale());
+            // Drop the head of grain out of the pointer's way. The beak and
+            // the spray must agree on this spot for all three pecks.
+            const double s=modelScale();
+            if(dipY<=125*s+9) {
+                if(dipX<160*s+30)millet.sign=-1;
+                if(dipX>desktop.width-160*s-30)millet.sign=1;
+                millet.x=dipX-millet.sign*(17*s+(millet.sign>0?10:24));
+            }
             ctrl->setLandingYaw(millet.sign * cat::MilletSpray::landingYaw);
         } else if (yarnHeld) {
             releaseYarn(now);
@@ -1116,6 +1128,7 @@ struct App {
     }
 
     void pollPointer(POINT pt, double now) {
+        pointerSample=pt;
         // Let the controller rest at the drop location while the bird eats.
         // It will chase the current pointer naturally on the next sample.
         if (millet.active && !millet.held && !hasOrigin) {
@@ -1216,7 +1229,16 @@ struct App {
         }
         ctx.restore();
 
-        catWin.present(pos.x, pos.y, 255);
+        const RECT screen{desktop.left,desktop.top,
+                          desktop.left+std::lround(desktop.width*desktop.pixelsPerDip),
+                          desktop.top+std::lround(desktop.height*desktop.pixelsPerDip)};
+        const bool eating=parrot && millet.active && !millet.held;
+        const bool hold=now-lastMoveMs>180. && !p.returning && !dragging && !eating;
+        const double meal=eating ? millet.age(now) : 0.;
+        const double atGrain=cat::MilletSpray::ease(meal/210.)*(1.-cat::MilletSpray::ease((meal-955.)/210.));
+        const POINT placed=clearance.place(ctx.pixels(),ctx.width(),ctx.height(),pos,pointerSample,screen,
+            dpiScale,p.scale*desktop.pixelsPerDip,p.heading,bird.flying,dt,hold,atGrain,selfTest);
+        catWin.present(placed.x, placed.y, 255);
 
         // The props share a click-through surface, never their animation state.
         if (parrot && millet.active) {
@@ -1230,7 +1252,10 @@ struct App {
             layer.translate(-desktop.x(origin.x), -desktop.y(origin.y));
             millet.draw(layer, p.scale, now);
             layer.restore();
-            propWin.present(origin.x, origin.y, static_cast<uint8_t>(std::lround(255*millet.opacity(now))));
+            const double share=atGrain*cat::MilletSpray::ease((meal-210.)/80.);
+            propWin.present(origin.x+std::lround(share*(placed.x-pos.x)),
+                            origin.y+std::lround(share*(placed.y-pos.y)),
+                            static_cast<uint8_t>(std::lround(255*millet.opacity(now))));
         } else if (!parrot && yarnActive) {
             if (yarnHeld) {
                 if (!yarnGrabbed) yarnGrabbed = ctrl->grab(yarn.r * 1.45 / p.scale, yarn.r * cat::YarnBall::CE);
@@ -1238,8 +1263,8 @@ struct App {
                 double g = p.grip.valid ? p.grip.g : 0.0;
                 double angle = p.pose.root.yaw;
                 double hx = p.hotX, hy = p.hotY + yarn.r * cat::YarnBall::CE;
-                double gx = p.grip.valid ? p.grip.x : 0.0;
-                double gy = p.grip.valid ? p.grip.y : 0.0;
+                double gx = p.grip.valid ? p.grip.x+(placed.x-pos.x)/desktop.pixelsPerDip : 0.0;
+                double gy = p.grip.valid ? p.grip.y+(placed.y-pos.y)/desktop.pixelsPerDip : 0.0;
                 double tx = hx + g * (gx + std::sin(angle) * yarn.r * 0.85 - hx);
                 double ty = hy + g * (gy + std::cos(angle) * yarn.r * 0.85 * cat::YarnBall::SE - hy);
                 double blend = std::max(1.0 - std::exp(-dt / 0.035), std::min(1.0, yarnGripTime / 0.3));
@@ -1312,6 +1337,7 @@ struct App {
             restoreCursor();
             ctrl.reset();
             birdMotion = {};
+            clearance.reset();
             catWin.hide(false);
             updateTrayTip(userPaused ? L"桌宠光标 · 已暂停" : L"桌宠光标 · 全屏自动静默中");
         } else {

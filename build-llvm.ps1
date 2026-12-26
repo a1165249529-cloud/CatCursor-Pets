@@ -18,6 +18,10 @@ try {
     & $ResourceCompiler resource.rc -O coff -o ../build/resource.o
     if ($LASTEXITCODE -ne 0) { throw 'Resource build failed' }
     if ($RenderCheck) {
+        & $Compiler @Common -mconsole -I. ../tests/clearancecheck.cpp ../build/resource.o @Libs -o ../build/clearancecheck.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Cursor clearance test build failed' }
+        & ../build/clearancecheck.exe
+        if ($LASTEXITCODE -ne 0) { throw "Cursor clearance test exited with code $LASTEXITCODE" }
         foreach ($Name in 'gaitcheck', 'shadowcheck', 'wheelcheck', 'reactioncheck', 'settlecheck', 'sleepcheck', 'turncheck', 'yarncheck') {
             & $Compiler @Common -mconsole -I. "../tests/$Name.cpp" -o "../build/$Name.exe"
             if ($LASTEXITCODE -ne 0) { throw "$Name build failed" }
