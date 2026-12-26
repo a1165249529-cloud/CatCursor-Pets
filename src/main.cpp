@@ -14,7 +14,9 @@
 #include "cat_clips.h"
 #include "cat_rig.h"
 #include "cat_controller.h"
+#include "parrot.h"
 #include "yarn.h"
+#include "millet.h"
 #include "laser.h"
 
 #include <algorithm>
@@ -44,6 +46,35 @@ constexpr UINT WM_APP_GUARD_DEAD = WM_APP + 3;
 constexpr UINT IDM_COAT_BLACK  = 1001;
 constexpr UINT IDM_COAT_ORANGE = 1002;
 constexpr UINT IDM_COAT_CALICO = 1003;
+constexpr UINT IDM_BUDGIE      = 1004;
+constexpr UINT IDM_COCKATIEL   = 1005;
+constexpr UINT IDM_LOVEBIRD    = 1006;
+constexpr UINT IDM_SLEEP_15    = 1040;
+constexpr UINT IDM_SLEEP_30    = 1041;
+constexpr UINT IDM_SLEEP_60    = 1042;
+constexpr UINT IDM_SLEEP_180   = 1043;
+constexpr UINT IDM_SLEEP_NEVER = 1044;
+
+struct BirdOption {
+    UINT command;
+    cat::BirdKind kind;
+    const wchar_t* name;
+    const char* key;
+};
+
+constexpr BirdOption birds[] = {
+    {IDM_BUDGIE,    cat::BirdKind::Budgie,    L"虎皮鹦鹉", "budgie"},
+    {IDM_COCKATIEL, cat::BirdKind::Cockatiel, L"玄凤鹦鹉", "cockatiel"},
+    {IDM_LOVEBIRD,  cat::BirdKind::Lovebird,  L"牡丹鹦鹉", "lovebird"},
+};
+
+struct SleepOption { UINT command; int seconds; const wchar_t* name; };
+constexpr SleepOption sleepOptions[] = {
+    {IDM_SLEEP_15,15,L"15 秒"}, {IDM_SLEEP_30,30,L"30 秒"},
+    {IDM_SLEEP_60,60,L"1 分钟"}, {IDM_SLEEP_180,180,L"3 分钟"},
+    {IDM_SLEEP_NEVER,0,L"永不休眠"}
+};
+constexpr UINT IDM_SIZE_MINI   = 1009;
 constexpr UINT IDM_SIZE_SMALL  = 1010;
 constexpr UINT IDM_SIZE_MEDIUM = 1011;
 constexpr UINT IDM_SIZE_LARGE  = 1012;
@@ -66,10 +97,30 @@ struct SpriteBox {
     double yarnDip;
 };
 
+struct SizeOption {
+    UINT command;
+    int value;
+    const wchar_t* label;
+    SpriteBox box;
+};
+
+constexpr SizeOption sizes[] = {
+    {IDM_SIZE_MINI,    38, L"最小", {160.0,  80.0, 102.0, 150.0}},
+    {IDM_SIZE_SMALL,   55, L"小",   {200.0, 100.0, 127.0, 180.0}},
+    {IDM_SIZE_MEDIUM,  78, L"中",   {240.0, 120.0, 152.0, 220.0}},
+    {IDM_SIZE_LARGE,  116, L"大",   {300.0, 150.0, 190.0, 300.0}},
+};
+
+const SizeOption* findSize(int value) {
+    for (const auto& option : sizes) {
+        if (option.value == value) return &option;
+    }
+    return nullptr;
+}
+
 SpriteBox spriteBoxForSize(int sizeVal) {
-    if (sizeVal <= 55) return {200.0, 100.0, 127.0, 180.0};
-    if (sizeVal <= 78) return {240.0, 120.0, 152.0, 220.0};
-    return {300.0, 150.0, 190.0, 300.0};
+    const auto* option = findSize(sizeVal);
+    return option ? option->box : findSize(78)->box;
 }
 
 // High-resolution monotonic clock in milliseconds
@@ -466,6 +517,77 @@ bool isFullscreenOrGameActive() {
 
 struct App* g_app = nullptr;
 
+// All tracking uses one desktop coordinate space. Changing monitors must never
+// reinterpret the cat's position, velocity history, grip or yarn tail.
+struct DesktopSpace {
+    LONG left = 0, top = 0;
+    double pixelsPerDip = 1.0;
+    double width = 0, height = 0;
+
+    static DesktopSpace current() {
+        const double base = std::max(1.0, GetDpiForSystem() / 96.0);
+        return {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                base, GetSystemMetrics(SM_CXVIRTUALSCREEN) / base,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN) / base};
+    }
+
+    double x(LONG px) const { return (px - left) / pixelsPerDip; }
+    double y(LONG py) const { return (py - top) / pixelsPerDip; }
+    POINT windowOrigin(double cx, double cy, double anchorX, double anchorY, double dpi) const {
+        return {left + std::lround(cx * pixelsPerDip - anchorX * dpi),
+                top  + std::lround(cy * pixelsPerDip - anchorY * dpi)};
+    }
+};
+
+// The caller owns the returned icon and must release it with DestroyIcon.
+HICON iconFromCanvas(const cat::Canvas2D& canvas) {
+    const int n = canvas.width();
+    const auto* src = canvas.pixels();
+    if (!src || n <= 0 || n != canvas.height()) return nullptr;
+
+    const size_t stride = ((static_cast<size_t>(n) + 15) / 16) * 2;
+    std::unique_ptr<BYTE[]> mask(new (std::nothrow) BYTE[stride * n]{});
+    if (!mask) return nullptr;
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = n;
+    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color) return nullptr;
+    if (!bits) { DeleteObject(color); return nullptr; }
+
+    // Convert premultiplied BGRA to straight alpha, with a 1-bit AND mask.
+    auto* dst = static_cast<uint32_t*>(bits);
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            const size_t i = static_cast<size_t>(y) * n + x;
+            const uint32_t p = src[i], a = p >> 24;
+            if (!a) {
+                mask[y * stride + x / 8] |= static_cast<BYTE>(0x80u >> (x % 8));
+                dst[i] = 0;
+            } else {
+                auto channel = [a](uint32_t c) {
+                    return std::min(255u, ((c & 255u) * 255u + a / 2) / a);
+                };
+                dst[i] = (a << 24) | (channel(p >> 16) << 16) | (channel(p >> 8) << 8) | channel(p);
+            }
+        }
+    }
+    ICONINFO info{};
+    info.fIcon = TRUE;
+    info.hbmColor = color;
+    info.hbmMask = CreateBitmap(n, n, 1, 1, mask.get());
+    HICON icon = info.hbmMask ? CreateIconIndirect(&info) : nullptr;
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    DeleteObject(color);
+    return icon;
+}
+
 struct App {
     HINSTANCE hInst = nullptr;
     HWND msgHwnd = nullptr;
@@ -478,16 +600,27 @@ struct App {
 
     cat::RasterScratch sharedScratch;
     LayeredSprite catWin;
-    LayeredSprite yarnWin;
+    LayeredSprite propWin;
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
+    cat::MilletSpray millet;
 
     MouseRing mouseRing;
 
+    cat::ParrotMotion birdMotion;
+    cat::ParrotRig parrotRig;
+
     // Settings
+    bool parrot = false;
+    cat::BirdKind birdKind = cat::BirdKind::Budgie;
+    int sleepDelay = 30;
+    const BirdOption& currentBird() const {
+        for (const auto& opt : birds) if (opt.kind == birdKind) return opt;
+        return birds[0];
+    }
     cat::CatCoat coat = cat::CatCoat::Calico;
-    int sizeVal = 78; // 55, 78, 116
+    int sizeVal = 78;
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     bool autoPauseFullscreen = true;
@@ -502,7 +635,7 @@ struct App {
     HMONITOR curMon = nullptr;
     RECT monRect{};
     double dpiScale = 1.0;
-    double viewW = 1920.0, viewH = 1080.0;
+    DesktopSpace desktop;
     int monHz = 60;
 
     // Pointer / drag state
@@ -542,13 +675,13 @@ struct App {
     std::wstring prefsPath() const { return getExeDir() + L"\\preferences.txt"; }
 
     void loadPrefs() {
-        std::ifstream f(prefsPath());
+        std::ifstream f(prefsPath().c_str());
         if (!f) return;
         std::string c;
         int s = 0;
         if (std::getline(f, c) && (f >> s)) {
             if (!c.empty() && c.back() == '\r') c.pop_back();
-            if (s == 55 || s == 78 || s == 116) {
+            if (findSize(s)) {
                 coat = (c == "orange") ? cat::CatCoat::Orange
                      : (c == "black")  ? cat::CatCoat::Black
                                        : cat::CatCoat::Calico;
@@ -566,11 +699,25 @@ struct App {
             if (f >> af && (af == 0 || af == 1)) {
                 autoPauseFullscreen = (af != 0);
             }
+            // Preserve both the original five-line cat settings and the
+            // old green bird token. Optional keys can be read in any order.
+            std::string token;
+            parrot = false;
+            birdKind = cat::BirdKind::Budgie;
+            sleepDelay = 30;
+            while (f >> token) {
+                if (token == "parrot") token = "budgie";
+                for (const auto& opt : birds) {
+                    if (token == opt.key) { parrot = true; birdKind = opt.kind; }
+                }
+                for (const auto& opt : sleepOptions)
+                    if (token == "sleep=" + std::to_string(opt.seconds)) sleepDelay = opt.seconds;
+            }
         }
     }
 
     void savePrefs() const {
-        std::ofstream f(prefsPath(), std::ios::trunc);
+        std::ofstream f(prefsPath().c_str(), std::ios::trunc);
         if (!f) return;
         const char* coatStr = (coat == cat::CatCoat::Orange) ? "orange"
                             : (coat == cat::CatCoat::Black)  ? "black"
@@ -578,6 +725,8 @@ struct App {
         f << coatStr << "\n"
           << sizeVal << "\n" << fpsCap << "\n" << static_cast<int>(cursorStyle) << "\n"
           << (autoPauseFullscreen ? 1 : 0) << "\n";
+        if (parrot) f << currentBird().key << "\n";
+        f << "sleep=" << sleepDelay << "\n";
     }
 
     void restoreCursor() {
@@ -677,17 +826,69 @@ struct App {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
+    const wchar_t* petName() const { return parrot ? currentBird().name : L"猫猫光标"; }
+    HICON makePetIcon() const {
+        const int size = std::max(16, GetSystemMetrics(SM_CXSMICON));
+        if (parrot) {
+            cat::Canvas2D tile;
+            tile.resize(size, size);
+            cat::ParrotRig{}.icon(tile, birdKind);
+            if (auto icon = iconFromCanvas(tile)) return icon;
+        }
+        auto icon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON),
+                                                   IMAGE_ICON, size, size, 0));
+        return icon ? icon : CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
+    }
+
+    void selectPet(UINT command) {
+        switch (command) {
+            case IDM_COAT_ORANGE: coat = cat::CatCoat::Orange; break;
+            case IDM_COAT_BLACK:  coat = cat::CatCoat::Black; break;
+            case IDM_COAT_CALICO: coat = cat::CatCoat::Calico; break;
+        }
+        const auto oldKind = birdKind;
+        const bool wasBird = parrot;
+        parrot = false;
+        for (const auto& opt : birds) {
+            if (opt.command == command) { parrot = true; birdKind = opt.kind; break; }
+        }
+        if (ctrl) ctrl->resetSleepTimer();
+        savePrefs();
+        if (wasBird == parrot && oldKind == birdKind) return;
+        if (yarnHeld && ctrl) ctrl->drop();
+        if (ctrl) {
+            ctrl->setForaging(false);
+            ctrl->setLandingYaw(std::nullopt);
+        }
+        if (dragging && !suspended) applyCursor(false);
+        hasOrigin = dragging = yarnHeld = yarnActive = yarnGrabbed = false;
+        millet = {};
+        propWin.hide(true);
+        birdMotion = {};
+        if (!trayAdded) return;
+        HICON old = nid.hIcon;
+        nid.hIcon = makePetIcon();
+        if (!nid.hIcon) { nid.hIcon = old; return; }
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        wcsncpy_s(nid.szTip, suspended ? L"桌宠光标 · 已暂停" : petName(), _TRUNCATE);
+        if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+            if (old) DestroyIcon(old);
+        } else {
+            DestroyIcon(nid.hIcon);
+            nid.hIcon = old;
+        }
+    }
+
     void addTrayIcon() {
+        if (nid.hIcon) DestroyIcon(nid.hIcon);
         nid = {};
         nid.cbSize = sizeof(nid);
         nid.hWnd = msgHwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
-        if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy_s(nid.szTip, L"猫猫光标", _TRUNCATE);
+        nid.hIcon = makePetIcon();
+        wcsncpy_s(nid.szTip, petName(), _TRUNCATE);
         trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     }
 
@@ -708,19 +909,26 @@ struct App {
         auto addChoice = [&](UINT id, const wchar_t* label, bool checked) {
             AppendMenuW(menu, MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED), id, label);
         };
-        addChoice(IDM_COAT_BLACK,  L"黑猫", coat == cat::CatCoat::Black);
-        addChoice(IDM_COAT_ORANGE, L"橘猫", coat == cat::CatCoat::Orange);
-        addChoice(IDM_COAT_CALICO, L"三花猫", coat == cat::CatCoat::Calico);
+        addChoice(IDM_COAT_BLACK,  L"黑猫", !parrot && coat == cat::CatCoat::Black);
+        addChoice(IDM_COAT_ORANGE, L"橘猫", !parrot && coat == cat::CatCoat::Orange);
+        addChoice(IDM_COAT_CALICO, L"三花猫", !parrot && coat == cat::CatCoat::Calico);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        addChoice(IDM_SIZE_SMALL,  L"小", sizeVal == 55);
-        addChoice(IDM_SIZE_MEDIUM, L"中", sizeVal == 78);
-        addChoice(IDM_SIZE_LARGE,  L"大", sizeVal == 116);
+        for (const auto& opt : birds) addChoice(opt.command, opt.name, parrot && birdKind == opt.kind);
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        for (const auto& option : sizes)
+            addChoice(option.command, option.label, sizeVal == option.value);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         HMENU curMenu = CreatePopupMenu();
         if (curMenu) {
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::CatnipWand   ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_CATNIP, L"绿色逗猫棒");
             AppendMenuW(curMenu, MF_STRING | (cursorStyle == cat::CursorStyle::SystemNative ? MF_CHECKED : MF_UNCHECKED), IDM_CUR_NATIVE, L"保留系统指针");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(curMenu), L"指针样式");
+        }
+        if (HMENU rest = CreatePopupMenu()) {
+            for (const auto& opt : sleepOptions)
+                AppendMenuW(rest, MF_STRING | (sleepDelay == opt.seconds ? MF_CHECKED : MF_UNCHECKED),
+                            opt.command, opt.name);
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rest), L"休眠等待");
         }
         HMENU fpsMenu = CreatePopupMenu();
         if (fpsMenu) {
@@ -732,7 +940,7 @@ struct App {
         AppendMenuW(menu, MF_STRING | (autoPauseFullscreen ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_FS, L"全屏/游戏自动静默");
         AppendMenuW(menu, MF_STRING | (isAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTOSTART, L"开机自启动");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复猫猫光标" : L"暂停并恢复系统指针");
+        AppendMenuW(menu, MF_STRING, IDM_TOGGLE, userPaused ? L"恢复桌宠光标" : L"暂停并恢复系统指针");
         AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
         POINT pt{};
@@ -747,18 +955,25 @@ struct App {
         SpriteBox box = spriteBoxForSize(sizeVal);
         int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * dpiScale)));
         catWin.canvas().setScratch(&sharedScratch);
-        yarnWin.canvas().setScratch(&sharedScratch);
+        propWin.canvas().setScratch(&sharedScratch);
         catWin.ensureSize(physCat, physCat);
-        if (yarnWin.visible()) {
+        if (yarnActive || millet.active) {
             int physYarn = std::max(64, static_cast<int>(std::lround(box.yarnDip * dpiScale)));
-            yarnWin.ensureSize(physYarn, physYarn);
+            propWin.ensureSize(physYarn, physYarn);
         }
         sharedScratch.shrinkTo(physCat, physCat);
     }
 
+    double modelScale() const {
+        return (sizeVal / 100.0) * dpiScale / desktop.pixelsPerDip;
+    }
+
     void updateMonitorFor(POINT pt) {
+        if (curMon && PtInRect(&monRect, pt)) return;
         HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if (mon == curMon && curMon != nullptr) return;
+        const bool refresh = !curMon;
+        if (refresh) desktop = DesktopSpace::current();
         curMon = mon;
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
@@ -767,34 +982,44 @@ struct App {
         } else {
             monRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
         }
+        const double oldDpi = dpiScale;
         dpiScale = getMonitorDpiScale(mon);
         monHz = getMonitorRefreshHz(mon);
-        viewW = static_cast<double>(monRect.right - monRect.left) / dpiScale;
-        viewH = static_cast<double>(monRect.bottom - monRect.top) / dpiScale;
+        // Equally scaled displays share the same simulation and sprite buffers.
+        if (!refresh && dpiScale == oldDpi) return;
         updateSpriteSizes();
-        if (ctrl) ctrl->setBounds(viewW, viewH);
-        if (yarnActive) yarn.setBounds(0.0, viewW, 0.0, viewH, sizeVal / 100.0, false);
+        if (ctrl) {
+            ctrl->setBounds(desktop.width, desktop.height);
+            ctrl->setScale(modelScale(), true);
+        }
+        if (yarnActive) yarn.setBounds(0.0, desktop.width, 0.0, desktop.height, modelScale(), false);
     }
 
     void ensureController(double dipX, double dipY, double now) {
         if (!ctrl) {
-            ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
-            ctrl->setBounds(viewW, viewH);
+            ctrl = std::make_unique<cat::CatController>(dipX, dipY, modelScale(), false);
+            ctrl->setBounds(desktop.width, desktop.height);
+            ctrl->setSleepDelay(sleepDelay);
             lastTickMs = now - 16.0;
         }
     }
 
-    void beginYarn(double dipX, double dipY) {
-        double scale = sizeVal / 100.0;
-        yarn.beginAt(dipX, dipY, viewW, viewH, scale);
+    void beginDrag(double dipX, double dipY) {
+        const SpriteBox box = spriteBoxForSize(sizeVal);
+        const int side = std::max(64, static_cast<int>(std::lround(box.yarnDip * dpiScale)));
+        propWin.canvas().setScratch(&sharedScratch);
+        propWin.ensureSize(side, side);
+        if (parrot) {
+            if (ctrl) ctrl->setForaging(true);
+            millet.start(dipX, dipY);
+            return;
+        }
+        double scale = modelScale();
+        yarn.beginAt(dipX, dipY, desktop.width, desktop.height, scale);
         yarnActive = true;
         yarnHeld = true;
         yarnGripTime = 0.0;
         yarnGrabbed = ctrl ? ctrl->grab(yarn.r * 1.45 / scale, yarn.r * cat::YarnBall::CE) : false;
-        SpriteBox box = spriteBoxForSize(sizeVal);
-        int physYarn = std::max(64, static_cast<int>(std::lround(box.yarnDip * dpiScale)));
-        yarnWin.canvas().setScratch(&sharedScratch);
-        yarnWin.ensureSize(physYarn, physYarn);
     }
 
     void releaseYarn(double now) {
@@ -805,17 +1030,35 @@ struct App {
         yarn.releaseVelocity();
     }
 
-    void releaseBallFromInput(POINT pt, double now) {
+    void releaseDragFromInput(POINT pt, double now) {
+        if (!hasOrigin && !dragging) return;
+        // Down and up can arrive between two samples at low frame rates.
+        // A real move still drops millet, even if no held frame was drawn.
+        if (parrot && hasOrigin && !dragging && passedDragThreshold(pt)) {
+            updateMonitorFor(pt);
+            beginDrag(desktop.x(pt.x), desktop.y(pt.y));
+            dragging = true;
+        }
         hasOrigin = false;
-        if (!dragging) return;
+        if (!dragging) {
+            if (parrot) birdMotion.press(now, 0);
+            return;
+        }
         dragging = false;
         applyCursor(false);
         updateMonitorFor(pt);
-        double dipX = (pt.x - monRect.left) / dpiScale;
-        double dipY = (pt.y - monRect.top) / dpiScale;
+        double dipX = desktop.x(pt.x);
+        double dipY = desktop.y(pt.y);
         ensureController(dipX, dipY, now);
         ctrl->pointerMove(dipX, dipY, now);
-        releaseYarn(now);
+        if (millet.held) {
+            const auto& frame = ctrl->update(0, now);
+            millet.follow(dipX, dipY, modelScale(), desktop.width, desktop.height, .016);
+            millet.land(now, frame.x, desktop.width, modelScale());
+            ctrl->setLandingYaw(millet.sign * cat::MilletSpray::landingYaw);
+        } else if (yarnHeld) {
+            releaseYarn(now);
+        }
     }
 
     void handleMouseEvents(double now) {
@@ -825,10 +1068,18 @@ struct App {
             if (suspended || closing) continue;
             woke = true;
             updateMonitorFor(ev.pt);
-            double dipX = (ev.pt.x - monRect.left) / dpiScale;
-            double dipY = (ev.pt.y - monRect.top) / dpiScale;
+            double dipX = desktop.x(ev.pt.x);
+            double dipY = desktop.y(ev.pt.y);
+            hasPrevPt = false; // Reconcile queued clicks with the next physical sample.
             ensureController(dipX, dipY, now);
             lastMoveMs = now;
+            if (millet.active && !millet.held &&
+                (ev.msg == WM_LBUTTONDOWN || ev.msg == WM_RBUTTONDOWN ||
+                 ev.msg == WM_MBUTTONDOWN || ev.msg == WM_MOUSEWHEEL || ev.msg == WM_MOUSEHWHEEL)) {
+                millet = {};
+                ctrl->setForaging(false);
+                propWin.hide(true);
+            }
             switch (ev.msg) {
                 case WM_LBUTTONDOWN:
                     hasOrigin = true;
@@ -836,12 +1087,14 @@ struct App {
                     ctrl->press(cat::PawSide::Left, dipX, dipY, now);
                     break;
                 case WM_LBUTTONUP:
-                    releaseBallFromInput(ev.pt, now);
+                    releaseDragFromInput(ev.pt, now);
                     break;
                 case WM_RBUTTONDOWN:
+                    if (parrot) birdMotion.press(now, 1);
                     ctrl->press(cat::PawSide::Right, dipX, dipY, now);
                     break;
                 case WM_MBUTTONDOWN:
+                    if (parrot) birdMotion.press(now, 2);
                     ctrl->press(cat::PawSide::Both, dipX, dipY, now);
                     break;
                 case WM_MOUSEWHEEL:
@@ -857,23 +1110,31 @@ struct App {
         }
     }
 
+    bool passedDragThreshold(POINT pt) const {
+        const long long dx = pt.x - dragOrigin.x, dy = pt.y - dragOrigin.y;
+        return dx * dx + dy * dy >= 9;
+    }
+
     void pollPointer(POINT pt, double now) {
+        // Let the controller rest at the drop location while the bird eats.
+        // It will chase the current pointer naturally on the next sample.
+        if (millet.active && !millet.held && !hasOrigin) {
+            hasPrevPt = false;
+            return;
+        }
         if (hasOrigin) {
             if (GetAsyncKeyState(VK_LBUTTON) >= 0) {
-                releaseBallFromInput(pt, now);
-            } else if (!dragging) {
-                long long dx = pt.x - dragOrigin.x;
-                long long dy = pt.y - dragOrigin.y;
-                if (dx * dx + dy * dy >= 9) {
-                    dragging = true;
-                    if (drawn) applyCursor(true);
-                    updateMonitorFor(pt);
-                    double dipX = (pt.x - monRect.left) / dpiScale;
-                    double dipY = (pt.y - monRect.top) / dpiScale;
-                    ensureController(dipX, dipY, now);
-                    ctrl->pointerMove(dipX, dipY, now);
-                    beginYarn(dipX, dipY);
-                }
+                releaseDragFromInput(pt, now);
+                if (millet.active) return;
+            } else if (!dragging && passedDragThreshold(pt)) {
+                dragging = true;
+                if (drawn) applyCursor(true);
+                updateMonitorFor(pt);
+                double dipX = desktop.x(pt.x);
+                double dipY = desktop.y(pt.y);
+                ensureController(dipX, dipY, now);
+                ctrl->pointerMove(dipX, dipY, now);
+                beginDrag(dipX, dipY);
             }
         }
         if (!hasPrevPt || prevPt.x != pt.x || prevPt.y != pt.y) {
@@ -881,10 +1142,10 @@ struct App {
             prevPt = pt;
             lastMoveMs = now;
             updateMonitorFor(pt);
-            double dipX = (pt.x - monRect.left) / dpiScale;
-            double dipY = (pt.y - monRect.top) / dpiScale;
+            double dipX = desktop.x(pt.x);
+            double dipY = desktop.y(pt.y);
             ensureController(dipX, dipY, now);
-            ctrl->setScale(sizeVal / 100.0);
+            ctrl->setScale(modelScale());
             ctrl->pointerMove(dipX, dipY, now);
         }
     }
@@ -898,7 +1159,7 @@ struct App {
             if (now > fpsStartMs + 3500.0) {
                 double fps = 1000.0 * fpsFrames / (now - fpsStartMs - 500.0);
                 wchar_t tip[128];
-                swprintf_s(tip, L"猫猫光标 · fps %.1f worstMs %.1f", fps, fpsWorstMs);
+                swprintf_s(tip, L"%ls · %.1f 帧/秒 · 最长 %.1f 毫秒", petName(), fps, fpsWorstMs);
                 updateTrayTip(tip);
                 fpsStartMs = now;
                 fpsFrames = 0;
@@ -909,39 +1170,68 @@ struct App {
         double dt = std::clamp((now - lastTickMs) / 1000.0, 0.001, 0.05);
         lastTickMs = now;
 
-        ctrl->setScale(sizeVal / 100.0);
+        ctrl->setScale(modelScale());
+        if (hasOrigin || dragging || millet.active) ctrl->resetSleepTimer();
         const auto& p = ctrl->update(dt, now);
         updateWandBend(p.hotX, p.hotY, dt, now);
 
-        // Compute subpixel-exact physical top-left of the size-adaptive DIP cat window
+        // Keep a flying bird in view at the outside edges, without clamping at the seam.
         SpriteBox box = spriteBoxForSize(sizeVal);
-        double idealX = std::round(p.x) - box.anchorX;
-        double idealY = std::round(p.y) - box.anchorY;
-        int physX = monRect.left + static_cast<int>(std::lround(idealX * dpiScale));
-        int physY = monRect.top + static_cast<int>(std::lround(idealY * dpiScale));
-        double winDipX = (physX - monRect.left) / dpiScale;
-        double winDipY = (physY - monRect.top) / dpiScale;
+        double x = parrot ? std::clamp(p.x, 31*p.scale, desktop.width-31*p.scale) : p.x;
+        double y = parrot ? std::clamp(p.y, 97*p.scale, desktop.height-5*p.scale) : p.y;
+        cat::BirdPose bird;
+        if (parrot) {
+            if (millet.held) {
+                millet.follow(p.hotX, p.hotY, p.scale, desktop.width, desktop.height, dt);
+            } else if (millet.active && millet.age(now) >= cat::MilletSpray::duration) {
+                millet = {};
+                ctrl->setForaging(false);
+                propWin.hide(true);
+            }
+            // Anchor the toes to the position actually drawn at desktop edges.
+            auto tracked=p;
+            tracked.x=x; tracked.y=y;
+            bird = birdMotion.step(tracked, dt, now, millet.held, birdKind);
+            millet.choreograph(bird, x, y, p.scale, now);
+        }
+        const POINT pos = desktop.windowOrigin(x, y, box.anchorX, box.anchorY, dpiScale);
 
         auto& ctx = catWin.canvas();
         ctx.resetState();
         ctx.clear();
         ctx.save();
-        ctx.scale(dpiScale, dpiScale);
-        ctx.translate(-winDipX, -winDipY);
-        cat::CatRig::DrawOpts opts;
-        opts.x = p.x;
-        opts.y = p.y;
-        opts.scale = p.scale;
-        opts.coat = coat;
-        opts.hasView = true;
-        opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = viewW; opts.view[3] = viewH;
-        rig.draw(ctx, p.pose, opts);
+        ctx.scale(desktop.pixelsPerDip, desktop.pixelsPerDip);
+        ctx.translate(-desktop.x(pos.x), -desktop.y(pos.y));
+        if (parrot) {
+            parrotRig.draw(ctx, bird, x, y, p.scale, birdKind);
+        } else {
+            cat::CatRig::DrawOpts opts;
+            opts.x = p.x;
+            opts.y = p.y;
+            opts.scale = p.scale;
+            opts.coat = coat;
+            opts.hasView = true;
+            opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = desktop.width; opts.view[3] = desktop.height;
+            rig.draw(ctx, p.pose, opts);
+        }
         ctx.restore();
 
-        catWin.present(physX, physY, 255);
+        catWin.present(pos.x, pos.y, 255);
 
-        // Yarn ball window (only allocated & shown while dragging or fading out)
-        if (yarnActive) {
+        // The props share a click-through surface, never their animation state.
+        if (parrot && millet.active) {
+            const double half = box.yarnDip * .5;
+            const auto origin = desktop.windowOrigin(millet.x, millet.y, half, half, dpiScale);
+            auto& layer = propWin.canvas();
+            layer.resetState();
+            layer.clear();
+            layer.save();
+            layer.scale(desktop.pixelsPerDip, desktop.pixelsPerDip);
+            layer.translate(-desktop.x(origin.x), -desktop.y(origin.y));
+            millet.draw(layer, p.scale, now);
+            layer.restore();
+            propWin.present(origin.x, origin.y, static_cast<uint8_t>(std::lround(255*millet.opacity(now))));
+        } else if (!parrot && yarnActive) {
             if (yarnHeld) {
                 if (!yarnGrabbed) yarnGrabbed = ctrl->grab(yarn.r * 1.45 / p.scale, yarn.r * cat::YarnBall::CE);
                 yarnGripTime += dt;
@@ -957,29 +1247,25 @@ struct App {
                            yarn.z + (ty / cat::YarnBall::SE - yarn.z) * blend, dt);
             } else if (now - yarnReleasedMs >= 900.0) {
                 yarnActive = false;
-                yarnWin.hide(true); // free DIB & scratch buffers to save RAM when not dragging!
+                propWin.hide(true); // free DIB & scratch buffers to save RAM when not dragging!
             }
             if (yarnActive) {
                 yarn.step(dt, yarnHeld);
                 double halfY = box.yarnDip * 0.5;
-                double yIdealX = std::round(yarn.x) - halfY;
-                double yIdealY = std::round(yarn.z * cat::YarnBall::SE) - halfY;
-                int yPhysX = monRect.left + static_cast<int>(std::lround(yIdealX * dpiScale));
-                int yPhysY = monRect.top + static_cast<int>(std::lround(yIdealY * dpiScale));
-                double yDipX = (yPhysX - monRect.left) / dpiScale;
-                double yDipY = (yPhysY - monRect.top) / dpiScale;
+                const POINT ball = desktop.windowOrigin(yarn.x, yarn.z * cat::YarnBall::SE,
+                                                        halfY, halfY, dpiScale);
 
-                auto& yctx = yarnWin.canvas();
+                auto& yctx = propWin.canvas();
                 yctx.resetState();
                 yctx.clear();
                 yctx.save();
-                yctx.scale(dpiScale, dpiScale);
-                yctx.translate(-yDipX, -yDipY);
+                yctx.scale(desktop.pixelsPerDip, desktop.pixelsPerDip);
+                yctx.translate(-desktop.x(ball.x), -desktop.y(ball.y));
                 yarn.draw(yctx);
                 yctx.restore();
 
                 double op = yarnHeld ? 1.0 : std::clamp((900.0 - (now - yarnReleasedMs)) / 500.0, 0.0, 1.0);
-                yarnWin.present(yPhysX, yPhysY, static_cast<uint8_t>(std::lround(op * 255.0)));
+                propWin.present(ball.x, ball.y, static_cast<uint8_t>(std::lround(op * 255.0)));
             }
         }
 
@@ -987,7 +1273,7 @@ struct App {
         if (now - lastTopmostMs > 1500.0) {
             lastTopmostMs = now;
             catWin.ensureTopmost();
-            if (yarnActive) yarnWin.ensureTopmost();
+            if (yarnActive || millet.active) propWin.ensureTopmost();
         }
 
         if (!drawn) {
@@ -1006,7 +1292,7 @@ struct App {
         bool wantSuspend = userPaused || (autoPauseFullscreen && autoPaused);
         if (wantSuspend == suspended) {
             if (suspended) {
-                updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+                updateTrayTip(userPaused ? L"桌宠光标 · 已暂停" : L"桌宠光标 · 全屏自动静默中");
             }
             return;
         }
@@ -1015,7 +1301,8 @@ struct App {
         hasOrigin = hasPrevPt = false;
         yarnHeld = false;
         yarnActive = false;
-        yarnWin.hide(true);
+        millet = {};
+        propWin.hide(true);
         wandBx = wandBy = wandBvx = wandBvy = wandSmVx = wandSmVy = 0.0;
         wandQx = wandQy = 0;
         wandInited = false;
@@ -1024,8 +1311,9 @@ struct App {
             uninstallMouseHook();
             restoreCursor();
             ctrl.reset();
+            birdMotion = {};
             catWin.hide(false);
-            updateTrayTip(userPaused ? L"猫猫光标 · 已暂停" : L"猫猫光标 · 全屏自动静默中");
+            updateTrayTip(userPaused ? L"桌宠光标 · 已暂停" : L"桌宠光标 · 全屏自动静默中");
         } else {
             installMouseHook();
             POINT pt{};
@@ -1036,7 +1324,7 @@ struct App {
             if (drawn && (!activeEvent || WaitForSingleObject(activeEvent, 0) != WAIT_OBJECT_0)) {
                 applyCursor(false);
             }
-            updateTrayTip(L"猫猫光标");
+            updateTrayTip(petName());
             armNextTimer(now);
         }
     }
@@ -1058,7 +1346,7 @@ struct App {
 
     void armNextTimer(double now) {
         if (!waitTimer || suspended || closing) return;
-        int tier = (ctrl && !yarnActive && !isWandSettling() && (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
+        int tier = (ctrl && !yarnActive && !millet.active && !isWandSettling() && (now - lastMoveMs > 350.0)) ? ctrl->motionTier() : 0;
         int activeHz = (fpsCap > 0) ? fpsCap : std::clamp(monHz, 60, 165);
         int targetHz = (tier == 2) ? std::min(30, activeHz)
                      : (tier == 1) ? std::min(60, activeHz)
@@ -1116,6 +1404,13 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            if (g_app) {
+                g_app->curMon = nullptr;
+                g_app->hasPrevPt = false;
+            }
+            return 0;
         case WM_APP_TRAY:
             if (g_app) {
                 if (lp == WM_LBUTTONDBLCLK) g_app->togglePause();
@@ -1140,12 +1435,15 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_app) {
                 bool redrawNow = false;
                 switch (LOWORD(wp)) {
-                    case IDM_COAT_BLACK:  g_app->coat = cat::CatCoat::Black;  g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_ORANGE: g_app->coat = cat::CatCoat::Orange; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_COAT_CALICO: g_app->coat = cat::CatCoat::Calico; g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_SMALL:  g_app->sizeVal = 55;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_MEDIUM: g_app->sizeVal = 78;  g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
-                    case IDM_SIZE_LARGE:  g_app->sizeVal = 116; g_app->updateSpriteSizes(); g_app->savePrefs(); redrawNow = true; break;
+                    case IDM_COAT_BLACK:
+                    case IDM_COAT_ORANGE:
+                    case IDM_COAT_CALICO:
+                    case IDM_BUDGIE:
+                    case IDM_COCKATIEL:
+                    case IDM_LOVEBIRD:
+                        g_app->selectPet(LOWORD(wp));
+                        redrawNow = true;
+                        break;
                     case IDM_FPS_AUTO:    g_app->fpsCap = 0;    g_app->savePrefs(); break;
                     case IDM_FPS_60:      g_app->fpsCap = 60;   g_app->savePrefs(); break;
                     case IDM_FPS_30:      g_app->fpsCap = 30;   g_app->savePrefs(); break;
@@ -1170,6 +1468,24 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         break;
                     case IDM_TOGGLE:      g_app->togglePause(); break;
                     case IDM_EXIT:        DestroyWindow(hwnd); break;
+                    default:
+                        for (const auto& option : sleepOptions) {
+                            if (option.command != LOWORD(wp)) continue;
+                            g_app->sleepDelay = option.seconds;
+                            if (g_app->ctrl) g_app->ctrl->setSleepDelay(option.seconds);
+                            g_app->savePrefs();
+                            redrawNow = true;
+                            break;
+                        }
+                        for (const auto& option : sizes) {
+                            if (option.command != LOWORD(wp)) continue;
+                            g_app->sizeVal = option.value;
+                            g_app->updateSpriteSizes();
+                            g_app->savePrefs();
+                            redrawNow = true;
+                            break;
+                        }
+                        break;
                 }
                 if (redrawNow && !g_app->suspended) {
                     double now = nowMs();
@@ -1278,7 +1594,15 @@ int runRenderSamples(const std::wstring& outDir) {
         canvas.restore();
         savePremulBgraAsPng(outDir + L"\\" + s.filename, canvas.pixels(), W, H, true);
     }
-    return 0;
+    canvas.resize(660, 188);
+    canvas.clear();
+    cat::ParrotRig bird;
+    cat::BirdPose perch;
+    perch.yaw = .96;
+    for (size_t i = 0; i < std::size(birds); ++i) {
+        bird.draw(canvas,perch,124+210*i,153,1.22,birds[i].kind);
+    }
+    return savePremulBgraAsPng(outDir + L"\\16_parrot.png", canvas.pixels(), canvas.width(), canvas.height(), false) ? 0 : 1;
 }
 
 int runRenderCursors(const std::wstring& outPath) {
@@ -1315,7 +1639,7 @@ int runRenderCursors(const std::wstring& outPath) {
     }
 
     // Verify 48x48 bounding box at neutral AND extreme bend states (confirm zero clipping inside 48x48!)
-    std::ofstream f(getExeDir() + L"\\build\\wand_bbox.txt", std::ios::trunc);
+    std::ofstream f((getExeDir() + L"\\build\\wand_bbox.txt").c_str(), std::ios::trunc);
     for (double by : {-1.0, 0.0, 1.0}) {
         for (double bx : {-1.0, 0.0, 1.0}) {
             cat::Canvas2D c48;
@@ -1351,7 +1675,7 @@ int runSelfTest(HINSTANCE hInst) {
     sc.lpszClassName = L"CatCursorSpriteTest";
     RegisterClassW(&sc);
 
-    if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+    if (!app.catWin.create(hInst, sc.lpszClassName) || !app.propWin.create(hInst, sc.lpszClassName)) {
         return 1;
     }
 
@@ -1361,15 +1685,15 @@ int runSelfTest(HINSTANCE hInst) {
 
     auto stepAt = [&](POINT p, const char* act, int dx = 0, int dy = 0) {
         app.updateMonitorFor(p);
-        double dipX = (p.x - app.monRect.left) / app.dpiScale;
-        double dipY = (p.y - app.monRect.top) / app.dpiScale;
+        double dipX = app.desktop.x(p.x);
+        double dipY = app.desktop.y(p.y);
         app.ensureController(dipX, dipY, t);
         app.ctrl->pointerMove(dipX, dipY, t);
         if (std::strcmp(act, "left") == 0) app.ctrl->press(cat::PawSide::Left, dipX, dipY, t);
         else if (std::strcmp(act, "right") == 0) app.ctrl->press(cat::PawSide::Right, dipX, dipY, t);
         else if (std::strcmp(act, "both") == 0) app.ctrl->press(cat::PawSide::Both, dipX, dipY, t);
         else if (std::strcmp(act, "scroll") == 0) app.ctrl->scroll(dx, dy, t);
-        else if (std::strcmp(act, "drag") == 0) app.beginYarn(dipX, dipY);
+        else if (std::strcmp(act, "drag") == 0) app.beginDrag(dipX, dipY);
         else if (std::strcmp(act, "drop") == 0) app.releaseYarn(t);
         else if (std::strcmp(act, "meow") == 0) app.ctrl->meow(1.0);
 
@@ -1392,7 +1716,8 @@ int runSelfTest(HINSTANCE hInst) {
     app.coat = cat::CatCoat::Calico;
     stepAt(p, "");
 
-    // Also verify calm/sleep state progression and motionTier() == 2
+    // Calm, awake pets can already use the low frame rate. The independent
+    // sleepcheck test verifies the full idle delay and wake-up transitions.
     for (int f = 0; f < 260; ++f) {
         t += 20.0;
         app.renderFrame(t);
@@ -1457,7 +1782,7 @@ int runSelfTest(HINSTANCE hInst) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
-    std::ofstream log(getExeDir() + L"\\test.log", std::ios::trunc);
+    std::ofstream log((getExeDir() + L"\\test.log").c_str(), std::ios::trunc);
     log << "status=ok"
         << " sprite=" << app.catWin.width() << "x" << app.catWin.height()
         << " dpi=" << app.dpiScale
@@ -1486,7 +1811,7 @@ int runBench(HINSTANCE hInst, int seconds) {
     sc.lpszClassName = L"CatCursorSpriteBench";
     RegisterClassW(&sc);
 
-    if (!app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) return 1;
+    if (!app.catWin.create(hInst, sc.lpszClassName) || !app.propWin.create(hInst, sc.lpszClassName)) return 1;
 
     POINT center{GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2};
     app.updateMonitorFor(center);
@@ -1511,7 +1836,7 @@ int runBench(HINSTANCE hInst, int seconds) {
         double t0 = nowMs();
         app.pollPointer(p, t0);
         if (frames == 60) {
-            app.beginYarn((p.x - app.monRect.left) / app.dpiScale, (p.y - app.monRect.top) / app.dpiScale);
+            app.beginDrag(app.desktop.x(p.x), app.desktop.y(p.y));
         } else if (frames == 180) {
             app.releaseYarn(t0);
         }
@@ -1535,7 +1860,7 @@ int runBench(HINSTANCE hInst, int seconds) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
 
-    std::ofstream log(getExeDir() + L"\\bench.log", std::ios::trunc);
+    std::ofstream log((getExeDir() + L"\\bench.log").c_str(), std::ios::trunc);
     log << "frames=" << frames
         << " avg_ms=" << avg
         << " p50_ms=" << p50
@@ -1620,7 +1945,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     RegisterClassW(&sc);
 
     app.msgHwnd = CreateWindowExW(0, mc.lpszClassName, L"CatCursor", 0, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
-    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName) || !app.yarnWin.create(hInst, sc.lpszClassName)) {
+    if (!app.msgHwnd || !app.catWin.create(hInst, sc.lpszClassName) || !app.propWin.create(hInst, sc.lpszClassName)) {
         CloseHandle(hReady);
         CloseHandle(app.activeEvent);
         CloseHandle(mutex);
@@ -1668,7 +1993,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.autoPaused = app.autoPauseFullscreen ? isFullscreenOrGameActive() : false;
     if (app.autoPaused) {
         app.suspended = true;
-        app.updateTrayTip(L"猫猫光标 · 全屏自动静默中");
+        app.updateTrayTip(L"桌宠光标 · 全屏自动静默中");
     } else {
         if (!app.installMouseHook()) {
             app.closing = true;
@@ -1732,7 +2057,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app.restoreCursor();
     cat::LaserCursor::cleanupCache();
     app.removeTrayIcon();
-    app.yarnWin.destroy();
+    app.propWin.destroy();
     app.catWin.destroy();
     if (app.guardWaitThread) { CloseHandle(app.guardWaitThread); }
     if (app.guardProc) { CloseHandle(app.guardProc); }

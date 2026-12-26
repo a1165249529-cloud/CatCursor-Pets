@@ -135,6 +135,15 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
     uint32_t* pixels() const { return pixels_; }
+    // Software 3D layers share this canvas. Their direct pixel writes must
+    // participate in the same dirty-row clearing as the vector paths.
+    void toDevice(double x, double y, double& u, double& v) const {
+        state_.mat.transformPoint(x, y, u, v);
+    }
+    void markRows(int first, int last) {
+        dirtyMinY_ = std::min(dirtyMinY_, std::max(0, first));
+        dirtyMaxY_ = std::max(dirtyMaxY_, std::min(height_-1, last));
+    }
 
     void resetState() {
         state_ = State{};

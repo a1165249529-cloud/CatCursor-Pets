@@ -2,6 +2,8 @@
 
 #include "cat_clips.h"
 #include "cat_rig.h"
+#include "rest_walk.h"
+#include "wheel_pose.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -37,6 +39,12 @@ public:
         GripOut grip;
         double away = 0;
         const char* state = "idle";
+        // Gesture phase and unmodified ground heading, before the cat's
+        // own spin. Birds use the same gesture clock with their own poses.
+        double actionPhase = 0, heading = HA;
+        bool returning = false, foraging = false;
+        RestWalk::Step birdFeet[2]{};
+        WheelPose wheel{};
     };
 
     CatController(double initX = 0, double initY = 0, double initScale = 1.0, bool reducedMotion = false)
@@ -67,11 +75,47 @@ public:
         }
     }
 
-    void setScale(double s) {
+    // Use the caller's monotonic clock for inactivity. Animation dt is capped
+    // for stable physics and would count too slowly when frames are skipped.
+    void setSleepDelay(int seconds) {
+        if (seconds < 0) seconds = 30;
+        if (sleepDelaySeconds_ == seconds) return;
+        sleepDelaySeconds_ = seconds;
+        if ((pA_.name == ClipId::LieDown || pA_.name == ClipId::Sleep) && !sleepDue(lV_))
+            wakeUp(true);
+    }
+
+    void resetSleepTimer() {
+        if (hasLastOut_) noteActivity(lV_);
+    }
+
+    void setForaging(bool active) {
+        if (foraging_==active) return;
+        foraging_=active;
+        wheel_.clear();
+        shake_.reset();
+        shakeRes_={};
+        pendingTrick_.reset();
+        if (active && isTrick(pA_.name)) {
+            switchState(ClipId::Idle,.12);
+            nA_=ClipId::Idle; WA_=0;
+        }
+    }
+
+    void setScale(double s, bool anchorAtCat = false) {
         if (!(s > 0.0) || s == GA_) return;
-        double ox = wq(RA_.x), oz = Bq(RA_.y);
+        if (restWalk_.planned) resetSleepTimer();
+        // On a DPI transition the cursor may be far ahead of the cat.
+        // Resize in place rather than multiplying that separation.
+        const double ax = anchorAtCat ? toScrX(t_.x) : RA_.x;
+        const double ay = anchorAtCat ? toScrY(t_.z) : RA_.y;
+        double ox = wq(ax), oz = Bq(ay);
+        if (anchorAtCat && mA_.active) {
+            mA_.dy *= s / GA_;
+            mA_.off *= s / GA_;
+        }
         GA_ = s;
-        double dx = wq(RA_.x) - ox, dz = Bq(RA_.y) - oz;
+        double dx = wq(ax) - ox, dz = Bq(ay) - oz;
         t_.x += dx; t_.z += dz;
         C_.x += dx; C_.z += dz;
         MV_ += dx; M_ += dz;
@@ -89,13 +133,33 @@ public:
         }
     }
 
+    // For a landed bird, idle on the same side of the food. Returning to
+    // the default cat rest angle would make it cross the cursor after eating.
+    void setLandingYaw(std::optional<double> yaw) {
+        landingYaw_ = yaw;
+        if (yaw) {
+            resetSleepTimer();
+            Z_ = {true, *yaw, 5.5};
+            Sq_ = {RA_.x, RA_.y};
+            XA_ = 0;
+        }
+    }
+
     void pointerMove(double x, double y, double nowMs) {
         if (!std::isfinite(x) || !std::isfinite(y)) return;
         x = clamp(x, 0.0, PA_);
         y = clamp(y, 0.0, Uq_);
         double dist = std::hypot(x - RA_.x, y - RA_.y);
+        if (dist > 2.5) landingYaw_.reset();
         double dtMs = RA_.hasT ? (nowMs - RA_.t) : 1e9;
         if (dtMs < 0.0) nowMs = RA_.t;
+        // Polling the same point must not wake a sleeping pet. A single
+        // physical pixel of genuine movement is enough even at high DPI.
+        if (dist > 1e-6) {
+            wheelStationary_=false;
+            noteActivity(nowMs);
+        }
+        else if (!lastActivityMs_) lastActivityMs_ = nowMs;
         bool jumped = (dist > TUNE_JUMP_PX && (dtMs > 70.0 || !RA_.seen));
         RA_.x = x; RA_.y = y; RA_.t = nowMs; RA_.hasT = true; RA_.seen = true;
         if (jumped) {
@@ -106,21 +170,25 @@ public:
         RA_.hist.push_back({x, y, nowMs});
         if (RA_.hist.size() > 400) RA_.hist.erase(RA_.hist.begin(), RA_.hist.begin() + 200);
         if (IA_.active && std::hypot(x - IA_.px, y - IA_.py) > 18.0) IA_.active = false;
-        if (!jumped && !IA_.active && shake_.add(x, y, nowMs)) {
+        if (!jumped && !foraging_ && !IA_.active && shake_.add(x, y, nowMs)) {
             checkShake(nowMs);
         }
     }
 
     void scroll(double dx, double dy, double nowMs) {
-        double S = (std::fabs(dy) >= std::fabs(dx)) ? dy : dx;
-        if (S == 0.0 || !std::isfinite(S)) return;
-        bA_.d += clamp(S, -600.0, 600.0);
-        bA_.dir = (S >= 0.0) ? 1.0 : -1.0;
-        bA_.until = std::max(bA_.until, std::min(nowMs, lV_ + 100.0) + TUNE_ROLL_QUIET * 1000.0);
+        if (!std::isfinite(dx) || !std::isfinite(dy) || (dx==0 && dy==0)) return;
+        // Scrolling resets the sleep timer, but a seated pet can simply
+        // look up or down. A wheel event is not a change of ground target.
+        noteActivity(nowMs,true);
+        if (foraging_ || mA_.active || isTrick(pA_.name)) return;
+        wheelStationary_=true;
+        wheel_.input(dx,dy,nowMs);
     }
 
     void press(PawSide side, double x, double y, double nowMs) {
+        wheel_.clear();
         pointerMove(x, y, nowMs);
+        noteActivity(nowMs);
         IA_.active = false;
         zA_.reset();
         XA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
@@ -142,6 +210,7 @@ public:
 
     void meow(double loud = 1.0) {
         if (pA_.name == ClipId::SpinFall) return;
+        resetSleepTimer();
         loud = clamp(loud, 0.0, 1.0);
         XA_ = 0.0; FA_ = 0.0; Sq_ = {RA_.x, RA_.y};
         if (pA_.name == ClipId::LieDown || pA_.name == ClipId::Sleep || pA_.name == ClipId::Wake) {
@@ -168,6 +237,7 @@ public:
 
     bool grab(double height, double dy, double untilMs = 1e30) {
         if (pA_.name == ClipId::SpinFall) return false;
+        resetSleepTimer();
         IA_.active = false; Z_.active = false; zA_.reset();
         hasQueuedDashPress_ = false; eA_.clear();
         j_.active = false; xA_.clear(); FA_ = 0.0;
@@ -187,11 +257,13 @@ public:
     }
 
     void drop() {
+        if (mA_.active && mA_.on) resetSleepTimer();
         if (mA_.active) mA_.on = false;
     }
 
     // Trigger clip for self-test / demo
     void trigger(ClipId id) {
+        resetSleepTimer();
         if (mA_.active && mA_.until < 1e29) drop();
         IA_.active = false; w_.active = false; Z_.active = false; zA_.reset();
         auto resetIdle = [&]() { XA_ = 0; Sq_ = {RA_.x, RA_.y}; FA_ = 24.0; };
@@ -209,9 +281,8 @@ public:
         if (id == ClipId::Meow) { meow(1.0); return; }
         if (id == ClipId::Stretch) { resetIdle(); grab(0.0, 0.0, lV_ + 2400.0); return; }
         if (id == ClipId::Roll) {
-            bA_.dir = 1.0; bA_.rate = 1800.0;
-            bA_.demo = lV_ + 1600.0; bA_.until = bA_.demo;
-            resetIdle(); return;
+            scroll(0.,-120.,lV_);
+            return;
         }
         if (id == ClipId::Loading) { qV_ = lV_ + 4000.0; resetIdle(); return; }
         resetIdle();
@@ -226,9 +297,10 @@ public:
 
     // Adaptive target frame rate hint: 0=active full refresh, 1=gentle transition (60Hz), 2=calm sit/sleep/idle (30Hz)
     int motionTier() const {
+        if(wheel_.active(lV_)) return 0;
         if ((pA_.name == ClipId::Sleep || pA_.name == ClipId::Sit || (pA_.name == ClipId::Idle && nA_ == ClipId::Idle)) &&
             !j_.active && !mA_.active && !tq_.active && !w_.active && !Z_.active && !dq_.active &&
-            std::fabs(V_) < 0.1 && rq_ < 2.0 && lV_ >= bA_.until) {
+            std::fabs(V_) < 0.1 && rq_ < 2.0) {
             return 2;
         }
         if ((pA_.name == ClipId::LieDown || pA_.name == ClipId::Sit || pA_.name == ClipId::Sleep) &&
@@ -246,6 +318,7 @@ public:
             if (hasLastOut_) return lastOut_;
             dt = 1e-4;
         }
+        if (!lastActivityMs_ || (mA_.active && mA_.on)) lastActivityMs_ = nowMs;
 
         auto E = pointerVel();
         double S = std::hypot(E.first, E.second);
@@ -259,6 +332,7 @@ public:
         if (mA_.active) { XA_ = 0.0; if (lV_ > mA_.until) drop(); }
 
         if (pendingTrick_.has_value()) {
+            wheel_.clear();
             ClipId CA = *pendingTrick_;
             pendingTrick_.reset();
             if (!(CA == ClipId::Purr360 && pA_.name == ClipId::SpinFall)) {
@@ -272,20 +346,6 @@ public:
                 if (CA == ClipId::Purr360) { hA_ = true; pA_.farTime = 0.0; }
                 s_ = true;
             }
-        }
-
-        if (dt > 0.0) {
-            double targetRate = (lV_ < bA_.demo) ? 1800.0 : (std::fabs(bA_.d) / dt);
-            bA_.rate += (targetRate - bA_.rate) * (1.0 - std::exp(-dt / 0.14));
-        }
-        bA_.d = 0.0;
-        bool u = (lV_ < bA_.until);
-        if (u && pA_.name != ClipId::Roll && pA_.name != ClipId::SpinFall && !j_.active && !hasQueuedDashPress_ && !mA_.active) {
-            IA_.active = false; Z_.active = false; zA_.reset();
-            switchState(ClipId::Roll, 0.15);
-            pA_.v = 0.0; pA_.sum = 0.0;
-            double CA = 65.0 * DEG * (std::sin(q_) > 0.0 ? 1.0 : -1.0);
-            if (!w_.active && rq_ < TUNE_WALK_ON) Z_ = {true, CA, 260.0 / oA_};
         }
 
         const auto& meta = clips.meta(pA_.name);
@@ -323,26 +383,11 @@ public:
                 wakeUp(U > 26.0 || S > 260.0 || mq_);
             } else if (pA_.name == ClipId::LieDown && pA_.t >= 1.0) {
                 switchState(ClipId::Sleep, 0.05);
-            } else if (pA_.name == ClipId::Sit && XA_ > 2.2) {
+            } else if (pA_.name == ClipId::Sit && sleepDue(nowMs)) {
                 switchState(ClipId::LieDown, 0.12, sitAt_);
             }
         } else if (pA_.name == ClipId::Loading) {
             pA_.t += dt / meta.duration;
-        } else if (pA_.name == ClipId::Roll) {
-            XA_ = 0.0;
-            double sq = u ? (bA_.dir * mix(1.15, 3.0, ss(250.0, 4500.0, bA_.rate)))
-                          : ((pA_.v < 0.0 ? -1.0 : 1.0) * std::max(std::fabs(pA_.v), 3.3));
-            pA_.v += (sq - pA_.v) * (1.0 - std::exp(-dt / 0.07));
-            double Vq = pA_.t - 0.9;
-            pA_.t += pA_.v * dt;
-            pA_.sum += std::fabs(pA_.v) * dt;
-            double Mq = pA_.t - 0.9;
-            bool Jq = (std::floor(Vq) != std::floor(Mq)) || kA_;
-            if (!u && Jq && (pA_.sum > 0.6 || kA_)) {
-                if (!kA_) pA_.t = 0.9;
-                switchState(ClipId::Idle, 0.26);
-                nA_ = ClipId::Idle; WA_ = 0.0; Sq_ = {RA_.x, RA_.y}; FA_ = 0.0;
-            }
         }
 
         if (D && pA_.name != ClipId::Wake) {
@@ -385,9 +430,18 @@ public:
         }
 
         bool MA = (pA_.name == ClipId::Idle && !mA_.active && !j_.active && !w_.active && eV_ == 0.0 && nA_ == ClipId::Idle && !zA_.has_value());
-        if (MA && !Z_.active && !isTrick(pA_.name) && XA_ > (uA ? 0.2 : 0.5)) {
-            double CA = pickRestYaw();
-            if (std::fabs(CatPose::wrap(CA - q_)) > 0.25) Z_ = {true, CA, 95.0 / oA_};
+        // Finish the chase, then keep the body and heading still. Blink,
+        // breathing, ear and tail channels remain live during this pause.
+        const double stillMs=nowMs-*lastActivityMs_;
+        const bool quiet=pA_.name==ClipId::Idle && !Z_.active && !w_.active &&
+            !mA_.active && !j_.active && !tq_.active && !hasQueuedDashPress_ &&
+            !IA_.active && eV_==0.0 && !zA_.has_value() && !uA;
+        const bool wheelHold=wheelStationary_ && wheel_.active(nowMs);
+        const bool holding=quiet && (wheelHold || (stillMs>=145.0 &&
+            (restWalk_.planned || std::hypot(N-t_.x,O-t_.z)<oA_+5.)));
+        if (holding && MA && !restWalk_.planned && stillMs>=RestWalk::delayMs) {
+            const double face=pickRestYaw();
+            restWalk_.plan({t_.x,t_.z,q_}, {N-oA_*std::sin(face),O-oA_*std::cos(face),face});
         }
         if (MA && !Z_.active && tq_.active && tq_.t < 0.5 && std::cos(q_) < 0.45) {
             Z_ = {true, pickRestYaw(), 330.0 / oA_};
@@ -399,7 +453,17 @@ public:
             g_ = q_;
         }
 
-        if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !(pA_.name == ClipId::Wake && pA_.full)) {
+        const bool steppingHome=restWalk_.active;
+        if (steppingHome) {
+            restWalk_.advance(dt,nowMs);
+            const auto& next=restWalk_.current;
+            l_={(next.x-t_.x)/dt,(next.z-t_.z)/dt};
+            V_=CatPose::wrap(next.yaw-q_)/dt;
+            t_={next.x,next.z};
+            q_=g_=next.yaw;
+        } else if (holding) {
+            l_={}; g_=q_; V_=r_=L_=EA_=0; P_=false;
+        } else if (pA_.name != ClipId::SpinFall && !isRestClip(pA_.name) && !(pA_.name == ClipId::Wake && pA_.full)) {
             int sub = std::max(1, static_cast<int>(std::ceil(dt / 0.006)));
             double sdt = dt / sub;
             double vqSum = 0.0, mqSum = 0.0;
@@ -438,7 +502,11 @@ public:
             ClipId prevGait = nA_;
             if (mA_.active && nA_ == ClipId::Run) nA_ = ClipId::Walk;
             jq_ = (K < TUNE_WALK_OFF) ? (jq_ + dt) : 0.0;
-            if (kA_) {
+            if (steppingHome) {
+                nA_ = ClipId::Walk;
+            } else if (holding) {
+                nA_ = ClipId::Idle;
+            } else if (kA_) {
                 nA_ = (K > TUNE_WALK_ON) ? ClipId::Walk : (jq_ > 0.05 ? ClipId::Idle : nA_);
             } else if (nA_ == ClipId::Run) {
                 if (K < TUNE_RUN_OFF) nA_ = (K < TUNE_WALK_ON) ? ClipId::Idle : ClipId::Walk;
@@ -460,7 +528,9 @@ public:
         double sA = 1.0;
         vq_ = 0.0;
         double dA = 0.0;
-        if (pA_.name == ClipId::Idle && nA_ != ClipId::Idle) {
+        if (steppingHome) {
+            vA_ = frac(restWalk_.phase*.5);
+        } else if (pA_.name == ClipId::Idle && nA_ != ClipId::Idle) {
             const auto& gFact = (nA_ == ClipId::Walk) ? gaitWalk_ : gaitRun_;
             double rate = (nA_ == ClipId::Walk) ? 3.5 : 4.6;
             double ease = (nA_ == ClipId::Walk) ? 2.4 : 2.9;
@@ -486,7 +556,8 @@ public:
         if (pA_.name == ClipId::Idle && !j_.active && !hasQueuedDashPress_ && !w_.active && !IA_.active && !Z_.active &&
             eV_ == 0.0 && nA_ == ClipId::Idle && !zA_.has_value() && (MA || kA_)) {
             if (uA) { if (XA_ > 0.22) switchState(ClipId::Loading, 0.3); }
-            else if (XA_ > 1.0) switchState(ClipId::Sit, 0.34);
+            else if (stillMs>=4000. && nowMs-restWalk_.finishedMs>=260.)
+                switchState(ClipId::Sit, 0.34);
         }
         if (pA_.name == ClipId::Loading) {
             if (D) { switchState(ClipId::Idle, 0.16); nA_ = ClipId::Idle; WA_ = 0.0; }
@@ -508,8 +579,7 @@ public:
                     }
                 }
             }
-        } else if (kA_ && KA == ClipId::Roll) {
-            pose = clips.eval(ClipId::Roll, 0.86);
+
         } else if (kA_ && isTrick(KA)) {
             pose = clips.eval(KA, KA == ClipId::SpinFall ? 0.74 : 0.5);
             if (KA == ClipId::Purr360) pose.root.yaw = 0.0;
@@ -631,7 +701,23 @@ public:
             pose.shadow.scale *= 1.0 - 0.012 * hV;
             pose.shadow.alpha *= 1.0 - 0.015 * hV;
         }
-        applyFootPinning(pose, dt, KA, pawMask, hV);
+        if (steppingHome) {
+            // Gait keys supply the torso, head and tail. Place paws in
+            // ground coordinates so a planted paw never slides in a pivot.
+            for (int i=0;i<4;++i) {
+                const double x=(i%2==0 ? 10. : -10.), z=i<2 ? 17. : -17.;
+                const auto step=restWalk_.place(x,z,(i==0||i==3)?0:1,8.5);
+                auto& leg=pose.leg(i);
+                leg.x=x+step.x; leg.z=z+step.z;
+                leg.y=step.lift; leg.curl=.085*step.lift;
+                auto& foot=feet_[i]; foot={}; foot.inited=true; foot.down=leg.y<.8;
+                foot.x=t_.x+leg.x*cx+leg.z*sx;
+                foot.z=t_.z-leg.x*sx+leg.z*cx;
+                foot.y=leg.y;
+            }
+        } else {
+            applyFootPinning(pose, dt, KA, pawMask, hV);
+        }
         pose.root.yaw += q_;
 
         const char* stName = "idle";
@@ -639,11 +725,29 @@ public:
         else if (j_.active) stName = (j_.side == PawSide::Left ? "pawLeft" : (j_.side == PawSide::Right ? "pawRight" : "pawBoth"));
         else if (mA_.active && mA_.on) stName = "stretch";
         else if (tq_.active) stName = "meow";
-        else if (KA == ClipId::Purr360 || KA == ClipId::Roll) stName = clips.meta(KA).name;
+        else if (KA == ClipId::Purr360) stName = clips.meta(KA).name;
         else if (uA) stName = "loading";
         else if (KA == ClipId::Idle) stName = Z_.active ? "walk" : clips.meta(nA_).name;
         else stName = clips.meta(KA).name;
 
+        // This overlay affects only the gaze, ears and tail. Keep it out of
+        // the clip blender and IK history so reversal cannot kick the feet.
+        lastOut_.wheel=wheel_.sample(nowMs);
+        const auto& look=lastOut_.wheel;
+        if (look.active>0) {
+            pose.head.pitch-=.50*look.up;
+            pose.head.y+=5.8*look.up;
+            pose.chest.y+=2.3*look.up;
+            pose.head.yaw+=.38*look.right;
+            pose.eyes.lookY=clamp(pose.eyes.lookY+look.up,-1.,1.);
+            pose.eyes.lookX=clamp(pose.eyes.lookX+look.right,-1.,1.);
+            pose.earR.splay+=.36*look.active+.15*look.flick;
+            pose.earL.pitch+=.30*look.sway;
+            pose.tail.side+=.40*look.sway;
+            pose.tail.curlSide+=.27*look.flick;
+            pose.tail.lift+=.20*look.up+.09*look.sway;
+            pose.tail.curlUp+=.22*look.flick;
+        }
         lastOut_.pose = pose;
         lastOut_.x = toScrX(t_.x);
         lastOut_.y = toScrY(t_.z);
@@ -651,6 +755,12 @@ public:
         lastOut_.hotX = RA_.x;
         lastOut_.hotY = RA_.y;
         lastOut_.state = stName;
+        lastOut_.actionPhase = clamp(pA_.t,0.,1.);
+        lastOut_.heading = q_;
+        lastOut_.returning=steppingHome;
+        lastOut_.foraging=foraging_;
+        for(int i=0;i<2;++i)
+            lastOut_.birdFeet[i]=steppingHome ? restWalk_.place(i?10.:-10.,4.,i,7.) : RestWalk::Step{};
         if (mA_.active && mA_.g > 0.02) {
             lastOut_.grip = {true, toScrX(mA_.x), toScrY(mA_.z), mA_.g, mA_.on};
         } else {
@@ -662,12 +772,35 @@ public:
     }
 
 private:
+    RestWalk restWalk_;
+    bool foraging_ = false;
+    int sleepDelaySeconds_ = 30;
+    std::optional<double> lastActivityMs_;
+
+    bool sleepDue(double nowMs) const {
+        return sleepDelaySeconds_ > 0 && lastActivityMs_ &&
+               nowMs - *lastActivityMs_ >= sleepDelaySeconds_ * 1000.0;
+    }
+
+    void noteActivity(double nowMs,bool keepSeat=false) {
+        if (restWalk_.planned) {
+            // Hand movement back to the chase at the current world position.
+            // Never finish a stale turn or snap to the cancelled destination.
+            restWalk_ = {};
+            g_ = q_; V_ = 0; r_ = 0;
+        }
+        if (!lastActivityMs_ || nowMs > *lastActivityMs_) lastActivityMs_ = nowMs;
+        XA_ = 0.0;
+        // Do not cancel other ongoing animations, especially queued swats,
+        // landing and the grip transition when the button is held.
+        if (isRestClip(pA_.name) && !(keepSeat && pA_.name==ClipId::Sit)) wakeUp(true);
+    }
+
     static constexpr double TUNE_JUMP_PX = 150.0;
     static constexpr double TUNE_WALK_ON = 20.0;
     static constexpr double TUNE_WALK_OFF = 9.0;
     static constexpr double TUNE_RUN_ON = 185.0;
     static constexpr double TUNE_RUN_OFF = 130.0;
-    static constexpr double TUNE_ROLL_QUIET = 0.16;
 
     struct Vec2 { double x = 0, z = 0; };
     struct HistPt { double x, y, t; };
@@ -942,7 +1075,7 @@ private:
     void wakeUp(bool fast) {
         ClipId I = pA_.name;
         auto toIdle = [&](double dur) { switchState(ClipId::Idle, dur); nA_ = ClipId::Idle; WA_ = 0.0; };
-        if (I == ClipId::Sit || I == ClipId::Loading || I == ClipId::Roll || (I == ClipId::LieDown && pA_.t < sitAt_ + 0.12)) {
+        if (I == ClipId::Sit || I == ClipId::Loading || (I == ClipId::LieDown && pA_.t < sitAt_ + 0.12)) {
             toIdle(0.17);
         } else if (I == ClipId::Purr360) {
             toIdle(0.14);
@@ -958,7 +1091,7 @@ private:
 
     void queuePaw(PawSide side) {
         if (pA_.name == ClipId::Purr360) switchState(ClipId::Idle, 0.12);
-        if (isRestClip(pA_.name) || pA_.name == ClipId::Wake || pA_.name == ClipId::Loading || pA_.name == ClipId::Roll) {
+        if (isRestClip(pA_.name) || pA_.name == ClipId::Wake || pA_.name == ClipId::Loading) {
             switchState(ClipId::Idle, 0.13); WA_ = 0.0; nA_ = ClipId::Idle;
         }
         if (!j_.active) {
@@ -994,6 +1127,7 @@ private:
     }
 
     double pickRestYaw() const {
+        if (landingYaw_) return *landingYaw_;
         double i = CatPose::wrap(q_);
         constexpr double I = -1.35, E = -0.5;
         auto penalty = [&](double D) {
@@ -1374,6 +1508,7 @@ private:
     struct { bool active = false; double to = 0, w = 0; } Z_;
     struct { bool active = false; double px = 0, py = 0, x = 0, z = 0; } IA_;
     std::optional<ClipId> zA_;
+    std::optional<double> landingYaw_;
 
     // Animation state machine
     double rq_ = 0.0, WA_ = 0.0, vA_ = 0.0, jq_ = 0.0, YA_ = 0.0, vq_ = 0.0, hq_ = 0.0, oq_ = 0.0, XA_ = 0.0, FA_ = 0.0;
@@ -1388,7 +1523,8 @@ private:
     bool hasQueuedDashPress_ = false;
     struct { bool active = false; double t = 0, clock = 0, loud = 1, to = 1; } tq_;
     struct { bool active = false, on = false; double g = 0, h = 0, dy = 0, off = 0, t = 0, until = 1e30, x = 0, z = 0; } mA_;
-    struct { double d = 0, dir = 1, rate = 0, until = -1e9, demo = -1e9; } bA_;
+    WheelMotion wheel_;
+    bool wheelStationary_ = false;
 
     // Pose transition blender
     std::array<double, CatPose::BLEND_FIELDS> Xq_{}, zq_{}, Nq_{}, Zq_{}, Aq_{};

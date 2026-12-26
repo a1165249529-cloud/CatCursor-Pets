@@ -180,7 +180,7 @@ private:
         std::array<std::vector<double>, CatPose::TOTAL_FIELDS> v, mi, mo;
         LagCfg lag;
 
-        void build(const std::vector<Keyframe>& keys, LagCfg lags = {}) {
+        void build(const std::vector<Keyframe>& keys, LagCfg lags) {
             lag = lags;
             const size_t n = keys.size();
             ts.resize(n);

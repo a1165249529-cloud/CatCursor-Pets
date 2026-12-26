@@ -192,21 +192,23 @@ public:
             ctx.lineTo(pts.back().first, pts.back().second);
         };
 
-        // White sticker outline for tail and ball
+        // Keep the sticker proportional to the yarn, including at miniature sizes.
+        const double outline = r * 0.125;
+        const double thread = r * 0.135;
         traceTail();
         ctx.setStrokeStyle(RGBA::fromHex(0xF6F6F3));
-        ctx.setLineWidth(r * 0.135 + 5.0);
+        ctx.setLineWidth(thread + 2.0 * outline * 0.75);
         ctx.stroke();
 
         ctx.beginPath();
-        ctx.arc(cx, cy, r + 3.4, 0.0, TAU);
+        ctx.arc(cx, cy, r + outline, 0.0, TAU);
         ctx.setFillStyle(RGBA::fromHex(0xF6F6F3));
         ctx.fill();
 
         // Golden tail
         traceTail();
         ctx.setStrokeStyle(RGBA::fromHex(0xE9B53A));
-        ctx.setLineWidth(r * 0.135);
+        ctx.setLineWidth(thread);
         ctx.stroke();
 
         // Golden ball clipped for strands
